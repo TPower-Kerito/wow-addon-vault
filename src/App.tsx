@@ -8,6 +8,7 @@ import type {
   AppUpdateInfo,
   FlavorInfo,
   GameFlavor,
+  UpdateCheckResult,
 } from './types';
 import { Navbar } from './components/Navbar';
 import { AddonList } from './components/AddonList';
@@ -245,6 +246,7 @@ export function App() {
 
   const isAddonUpdatable = (a: Addon) => {
     if (a.ignored) return false;
+    if (a.managed === false || a.source === 'local') return false;
     if (!a.latest_version || a.latest_version === '-' || a.latest_version === 'none') return false;
     return Boolean(a.has_update);
   };
@@ -309,8 +311,9 @@ export function App() {
     const effectiveSettings = overrideSettings || settings;
     setCheckingUpdates(true);
     try {
-      const refreshed = await invoke<Addon[]>('check_all_updates');
+      const checkResult = await invoke<UpdateCheckResult>('check_all_updates');
       if (seq !== flavorSwitchSeqRef.current) return;
+      const refreshed = checkResult.addons;
       setAddons(refreshed);
       const toUpdate = refreshed.filter(isAddonUpdatable);
       const count = toUpdate.length;
@@ -323,10 +326,19 @@ export function App() {
             'Auto-Update'
           );
         } else {
-          showToast(`Found ${count} addon update${count > 1 ? 's' : ''}!`);
+          const failNote =
+            checkResult.failed_count > 0 ? ` (${checkResult.failed_count} check failed)` : '';
+          showToast(`Found ${count} addon update${count > 1 ? 's' : ''}!${failNote}`);
         }
       } else if (!isBackground) {
-        showToast('All addons are up to date! 🛡️');
+        if (checkResult.failed_count > 0) {
+          showToast(
+            `Checked ${checkResult.checked} addons: 0 updates, ${checkResult.failed_count} failed to check.`,
+            'error'
+          );
+        } else {
+          showToast('All addons are up to date! 🛡️');
+        }
       }
     } catch (err: any) {
       if (!isBackground) {

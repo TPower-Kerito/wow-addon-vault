@@ -40,6 +40,26 @@ export interface Addon {
   ignored?: boolean | null;
   release_channel?: 'release' | 'beta' | 'alpha' | string | null;
   interface_versions?: string[] | null;
+  managed?: boolean;
+  fingerprint?: string | null;
+  hidden?: boolean;
+  last_check_error?: string | null;
+}
+
+export interface UpdateCheckResult {
+  addons: Addon[];
+  checked: number;
+  updates_available: number;
+  failed_count: number;
+  skipped_unmanaged: number;
+}
+
+export interface RematchSummary {
+  addons: Addon[];
+  total: number;
+  rematched: number;
+  thumbnails_backfilled: number;
+  still_unmatched: number;
 }
 
 export interface AddonPackItem {
@@ -79,6 +99,7 @@ export interface AddonDetails {
   versions: AddonVersion[];
   download_url?: string | null;
   website_url?: string | null;
+  source_url?: string | null;
   source: string;
   downloads?: string | null;
   latest_version?: string | null;
@@ -109,6 +130,7 @@ export interface ScannedAddon {
   wowi_id?: string | null;
   tukui_id?: string | null;
   interface_versions?: string[];
+  fingerprint?: string | null;
 }
 
 export interface AppUpdateInfo {

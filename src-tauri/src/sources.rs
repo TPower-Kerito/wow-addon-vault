@@ -594,6 +594,273 @@ pub async fn fetch_github_release(
     })
 }
 
+pub fn canonical_source_url(source: &str, target: &str) -> Option<String> {
+    let clean = target.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    match source.to_lowercase().as_str() {
+        "wago" => {
+            let slug = clean
+                .trim_start_matches("wago:")
+                .trim_start_matches("https://addons.wago.io/addons/")
+                .trim_end_matches('/');
+            if slug.is_empty() {
+                None
+            } else {
+                Some(format!("https://addons.wago.io/addons/{}", slug))
+            }
+        }
+        "github" => {
+            let repo = clean.trim_start_matches("github:").trim_matches('/');
+            if repo.is_empty() {
+                None
+            } else {
+                Some(format!("https://github.com/{}", repo))
+            }
+        }
+        "wowi" => {
+            let id = clean.trim_start_matches("wowi:").trim();
+            if id.is_empty() {
+                None
+            } else {
+                Some(format!("https://www.wowinterface.com/downloads/info{}.html", id))
+            }
+        }
+        "tukui" => {
+            let slug = clean.trim_start_matches("tukui:").trim();
+            if slug.eq_ignore_ascii_case("elvui") {
+                Some("https://www.tukui.org/download.php?ui=elvui".to_string())
+            } else if slug.eq_ignore_ascii_case("tukui") {
+                Some("https://www.tukui.org/download.php?ui=tukui".to_string())
+            } else if !slug.is_empty() {
+                Some(format!("https://www.tukui.org/addons.php?id={}", slug))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Builds a list of `AddonVersion` entries from a GitHub `/releases` JSON array
+/// using filename-based flavor heuristics (no extra network calls per historical release).
+pub fn build_github_versions_from_releases(
+    releases: &[Value],
+    game_flavor: &str,
+) -> Vec<AddonVersion> {
+    let norm_flavor = crate::config::normalize_flavor_id(Some(game_flavor));
+    let flavor_lbl = crate::config::flavor_label(Some(norm_flavor)).to_string();
+    let mut versions = Vec::new();
+
+    for rel in releases {
+        if rel["draft"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let tag = match rel["tag_name"].as_str() {
+            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => continue,
+        };
+
+        let zip_assets: Vec<(String, String)> = rel["assets"]
+            .as_array()
+            .map(|assets| {
+                assets
+                    .iter()
+                    .filter_map(|asset| {
+                        let name = asset["name"].as_str()?.to_lowercase();
+                        let url = asset["browser_download_url"].as_str()?.to_string();
+                        if name.ends_with(".zip") {
+                            Some((name, url))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut download_url: Option<String> = None;
+        if !zip_assets.is_empty() {
+            download_url = match norm_flavor {
+                "forever" => zip_assets
+                    .iter()
+                    .find(|(n, _)| n.contains("forever"))
+                    .map(|(_, u)| u.clone()),
+                "classic_era" => zip_assets
+                    .iter()
+                    .find(|(n, _)| n.contains("vanilla") || n.contains("era") || n.contains("classic"))
+                    .map(|(_, u)| u.clone()),
+                "classic" => zip_assets
+                    .iter()
+                    .find(|(n, _)| {
+                        n.contains("mists") || n.contains("mop") || n.contains("cata") || n.contains("classic")
+                    })
+                    .map(|(_, u)| u.clone()),
+                _ => zip_assets
+                    .iter()
+                    .find(|(n, _)| n.contains("retail") || n.contains("mainline"))
+                    .map(|(_, u)| u.clone()),
+            };
+
+            if download_url.is_none() {
+                download_url = zip_assets
+                    .iter()
+                    .find(|(n, _)| !asset_has_explicit_other_flavor_tag(n, norm_flavor))
+                    .map(|(_, u)| u.clone());
+            }
+        }
+
+        let final_url = download_url
+            .or_else(|| rel["zipball_url"].as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+
+        if final_url.is_empty() {
+            continue;
+        }
+
+        let release_date = rel["published_at"]
+            .as_str()
+            .map(|s| s.split('T').next().unwrap_or(s).to_string());
+        let changelog = rel["body"]
+            .as_str()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let tag_low = tag.to_lowercase();
+        let stability = if tag_low.contains("alpha") {
+            "Alpha"
+        } else if rel["prerelease"].as_bool().unwrap_or(false) || tag_low.contains("beta") {
+            "Beta"
+        } else {
+            "Release"
+        };
+
+        versions.push(AddonVersion {
+            version: tag,
+            game_version: flavor_lbl.clone(),
+            download_url: final_url,
+            release_date,
+            changelog,
+            stability: Some(stability.to_string()),
+        });
+    }
+
+    versions
+}
+
+/// Fetches full GitHub repository details + complete release history (up to 25 releases)
+/// and canonical `source_url`.
+pub async fn fetch_github_details(
+    state: &AppState,
+    repo: &str,
+    token: Option<&str>,
+    game_flavor: Option<&str>,
+) -> Result<AddonDetails, String> {
+    let clean_repo = parse_github_repo(repo)?;
+    let norm_flavor = crate::config::normalize_flavor_id(game_flavor);
+    let flavor_lbl = crate::config::flavor_label(Some(norm_flavor)).to_string();
+
+    let repo_url = format!("https://api.github.com/repos/{}", clean_repo);
+    let (_, repo_opt) = github_get_json(state, &repo_url, token).await?;
+    let repo_json = repo_opt
+        .ok_or_else(|| format!("GitHub repository '{}' not found (HTTP 404).", clean_repo))?;
+
+    let name = repo_json["name"]
+        .as_str()
+        .unwrap_or(&clean_repo)
+        .to_string();
+    let author = repo_json["owner"]["login"]
+        .as_str()
+        .unwrap_or("Unknown")
+        .to_string();
+    let summary = repo_json["description"]
+        .as_str()
+        .unwrap_or("GitHub WoW Addon")
+        .to_string();
+    let default_branch = repo_json["default_branch"].as_str();
+    let avatar = repo_json["owner"]["avatar_url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let stars = repo_json["stargazers_count"]
+        .as_u64()
+        .map(|s| format!("⭐ {}", format_download_count(s)));
+
+    let canonical_url = canonical_source_url("github", &clean_repo);
+    let homepage = repo_json["homepage"]
+        .as_str()
+        .map(|s| s.trim())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|s| s.to_string());
+    let website_url = homepage.or_else(|| canonical_url.clone());
+
+    let list_url = format!(
+        "https://api.github.com/repos/{}/releases?per_page=25",
+        clean_repo
+    );
+    let mut versions = Vec::new();
+    let mut primary_download_url = None;
+    let mut latest_version = None;
+
+    if let Ok((_, Some(Value::Array(arr)))) = github_get_json(state, &list_url, token).await {
+        versions = build_github_versions_from_releases(&arr, norm_flavor);
+        // Use strict release.json matching on the primary stable release if available
+        if let Some(best_rel) = select_release_for_channel(&arr, Some("release")) {
+            let best_tag = best_rel["tag_name"].as_str().unwrap_or("").to_string();
+            if let Ok(resolved_url) =
+                resolve_github_release_download_url(state, best_rel, Some(norm_flavor), token).await
+            {
+                primary_download_url = Some(resolved_url.clone());
+                if !best_tag.is_empty() {
+                    latest_version = Some(best_tag.clone());
+                    if let Some(v) = versions.iter_mut().find(|v| v.version == best_tag) {
+                        v.download_url = resolved_url;
+                    }
+                }
+            }
+        }
+    }
+
+    if versions.is_empty() {
+        let (ver, dl, date) =
+            fetch_github_default_branch_fallback(state, &clean_repo, default_branch, token).await?;
+        primary_download_url = Some(dl.clone());
+        latest_version = Some(ver.clone());
+        versions.push(AddonVersion {
+            version: ver,
+            game_version: flavor_lbl,
+            download_url: dl,
+            release_date: date,
+            changelog: Some(
+                "Tracked from default branch (no published GitHub Releases).".to_string(),
+            ),
+            stability: Some("Branch".to_string()),
+        });
+    } else if primary_download_url.is_none() {
+        if let Some(first) = versions.first() {
+            primary_download_url = Some(first.download_url.clone());
+            latest_version = Some(first.version.clone());
+        }
+    }
+
+    Ok(AddonDetails {
+        id: format!("github:{}", clean_repo),
+        name,
+        author,
+        summary: summary.clone(),
+        description: summary,
+        image_url: avatar,
+        screenshots: Vec::new(),
+        versions,
+        download_url: primary_download_url,
+        website_url,
+        source_url: canonical_url,
+        source: "github".to_string(),
+        downloads: stars,
+        latest_version,
+    })
+}
+
 /// Lightweight update check for an already-tracked GitHub addon.
 /// Skips `/repos/{owner}/{repo}` completely when releases exist and leverages ETag `304 Not Modified`.
 pub async fn fetch_github_update(
@@ -860,10 +1127,14 @@ pub async fn fetch_wago_addon(
         download_url: details.download_url,
         summary: Some(details.summary),
         image_url: details.image_url,
-        updated_at: None,
+        updated_at: details.versions.first().and_then(|v| v.release_date.clone()),
         ignored: None,
         release_channel: None,
         interface_versions: None,
+        managed: true,
+        fingerprint: None,
+        hidden: false,
+        last_check_error: None,
     })
 }
 
@@ -1281,7 +1552,7 @@ pub fn wowi_supports_flavor(game_versions: &[String], game_flavor: &str) -> bool
             "forever" => t.starts_with("1.60") || t.starts_with("160"),
             "classic_era" => t.starts_with("1.15") || t.starts_with("1.14") || t.starts_with("1.13"),
             "classic" => t.starts_with("4.4") || t.starts_with("5.5") || t.starts_with("3.4") || t.starts_with("2.5"),
-            _ => t.starts_with("11.") || t.starts_with("12.") || t.starts_with("10."),
+            _ => t.starts_with("13.") || t.starts_with("12.") || t.starts_with("11.") || t.starts_with("10."),
         }
     })
 }
@@ -1330,11 +1601,15 @@ pub async fn get_wowi_filelist(state: &AppState) -> Vec<WowiFileListItem> {
 
     if disk_valid {
         if let Ok(content) = fs::read_to_string(&cache_file) {
-            if let Ok(items) = serde_json::from_str::<Vec<WowiFileListItem>>(&content) {
-                if !items.is_empty() {
+            match serde_json::from_str::<Vec<WowiFileListItem>>(&content) {
+                Ok(items) if !items.is_empty() => {
                     state.set_cached_wowi(items.clone()).await;
                     return items;
                 }
+                Err(e) => {
+                    log::warn!("Failed to parse cached WoWInterface filelist.json: {}", e);
+                }
+                _ => {}
             }
         }
     }
@@ -1347,12 +1622,16 @@ pub async fn get_wowi_filelist(state: &AppState) -> Vec<WowiFileListItem> {
     {
         if res.status().is_success() {
             if let Ok(text) = res.text().await {
-                if let Ok(items) = serde_json::from_str::<Vec<WowiFileListItem>>(&text) {
-                    if !items.is_empty() {
+                match serde_json::from_str::<Vec<WowiFileListItem>>(&text) {
+                    Ok(items) if !items.is_empty() => {
                         let _ = fs::write(&cache_file, &text);
                         state.set_cached_wowi(items.clone()).await;
                         return items;
                     }
+                    Err(e) => {
+                        log::warn!("Failed to deserialize WoWInterface filelist.json: {}", e);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1435,14 +1714,31 @@ pub async fn fetch_wowi_details(
         .collect();
 
     let flavor_lbl = crate::config::flavor_label(game_flavor).to_string();
+    let canonical_url = canonical_source_url("wowi", &d.id.to_string());
+    let website_url = d
+        .file_info_uri
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| canonical_url.clone());
+
+    // Enrich game_version label from cached filelist if available
+    let game_version_label = if let Some(cached) = state.get_cached_wowi().await {
+        cached
+            .iter()
+            .find(|item| item.id == d.id)
+            .filter(|item| !item.game_versions.is_empty())
+            .map(|item| format!("{} ({})", flavor_lbl, item.game_versions.join(", ")))
+            .unwrap_or_else(|| flavor_lbl.clone())
+    } else {
+        flavor_lbl
+    };
 
     Ok(AddonDetails {
         id: format!("wowi:{}", d.id),
-        name: d.title,
+        name: html_escape::decode_html_entities(&d.title),
         author: if d.author.trim().is_empty() {
             "WoWInterface Author".to_string()
         } else {
-            d.author
+            html_escape::decode_html_entities(&d.author)
         },
         summary,
         description,
@@ -1450,16 +1746,17 @@ pub async fn fetch_wowi_details(
         screenshots,
         versions: vec![AddonVersion {
             version: d.version.clone(),
-            game_version: flavor_lbl,
+            game_version: game_version_label,
             download_url: download_url.clone(),
             release_date,
             changelog,
             stability: Some("Release".to_string()),
         }],
         download_url: Some(download_url),
-        website_url: Some(format!("https://www.wowinterface.com/downloads/info{}.html", d.id)),
+        website_url,
+        source_url: canonical_url,
         source: "wowi".to_string(),
-        downloads: Some(d.downloads.to_string()),
+        downloads: Some(format_download_count(d.downloads)),
         latest_version: Some(d.version),
     })
 }
@@ -1491,6 +1788,10 @@ pub async fn fetch_wowi_addon(
         ignored: None,
         release_channel: None,
         interface_versions: None,
+        managed: true,
+        fingerprint: None,
+        hidden: false,
+        last_check_error: None,
     })
 }
 
@@ -1808,8 +2109,11 @@ pub async fn browse_addons_combined(
         let mut wowi_matches: Vec<&WowiFileListItem> = wowi_list
             .iter()
             .filter(|item| {
+                if item.title.trim().is_empty() {
+                    return false;
+                }
                 if q_str.is_empty() {
-                    item.downloads >= 50_000
+                    wowi_supports_flavor(&item.game_versions, active_flavor) || item.downloads >= 10_000
                 } else {
                     item.title.to_lowercase().contains(&q_str)
                         || item.author.to_lowercase().contains(&q_str)
@@ -1823,20 +2127,32 @@ pub async fn browse_addons_combined(
             cb.cmp(&ca).then_with(|| b.downloads.cmp(&a.downloads))
         });
 
-        let per_page = 12usize;
+        let per_page = if src_filter == "wowi" { 24usize } else { 12usize };
         let skip = ((page.saturating_sub(1)) as usize) * per_page;
         for item in wowi_matches.into_iter().skip(skip).take(per_page) {
             let compat = wowi_supports_flavor(&item.game_versions, active_flavor);
             let gv_summary = if item.game_versions.is_empty() {
-                "WoWInterface addon".to_string()
+                if item.version.trim().is_empty() {
+                    "WoWInterface addon".to_string()
+                } else {
+                    format!("WoWInterface • v{}", item.version.trim())
+                }
             } else {
-                format!("WoWInterface • v{} • Patches: {}", item.version, item.game_versions.join(", "))
+                format!(
+                    "WoWInterface • v{} • Patches: {}",
+                    item.version.trim(),
+                    item.game_versions.join(", ")
+                )
             };
             combined.push(WagoSearchResult {
-                name: item.title.clone(),
+                name: html_escape::decode_html_entities(item.title.trim()),
                 summary: gv_summary,
                 slug: format!("wowi:{}", item.id),
-                author: item.author.clone(),
+                author: if item.author.trim().is_empty() {
+                    "WoWInterface Author".to_string()
+                } else {
+                    html_escape::decode_html_entities(item.author.trim())
+                },
                 image_url: None,
                 downloads: Some(format_download_count(item.downloads)),
                 updated_at: format_epoch_ms_date(item.last_update),
@@ -1932,6 +2248,179 @@ pub async fn browse_addons_combined(
     Ok(deduplicate_and_rank_results(combined, &q_str, sort_mode))
 }
 
+#[derive(Debug, Clone)]
+pub struct WagoReleaseEntry {
+    pub version: AddonVersion,
+    pub matches_active_flavor: bool,
+    pub is_stable: bool,
+    pub created_at_raw: String,
+}
+
+fn extract_patch_list(val: &Value) -> Vec<String> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parses a single Wago `/versions` release JSON object, evaluating every `supported_*_patches`
+/// array independently so multi-flavor builds (e.g. Retail + WoW Forever in the same zip,
+/// like VuhDo, BuffReminders, and Targeted Spells) match Retail reliably while Forever-only
+/// releases are strictly rejected on Retail.
+pub fn parse_wago_release_entry(r: &Value, game_flavor: &str) -> Option<WagoReleaseEntry> {
+    let label = r["label"].as_str().unwrap_or("").trim().to_string();
+    let dlink = r["download_link"].as_str().unwrap_or("").trim().to_string();
+    if label.is_empty() || dlink.is_empty() {
+        return None;
+    }
+
+    let raw_stability = r["stability"].as_str().unwrap_or("stable");
+    let stability = match raw_stability.to_lowercase().as_str() {
+        "alpha" => "Alpha",
+        "beta" => "Beta",
+        _ => "Release",
+    };
+    let is_stable = stability == "Release";
+
+    let changelog = r["changelog"].as_str().map(|s| s.to_string());
+    let created_at_raw = r["created_at"].as_str().unwrap_or("").to_string();
+    let created_at = if created_at_raw.is_empty() {
+        None
+    } else {
+        Some(created_at_raw.split('T').next().unwrap_or(&created_at_raw).to_string())
+    };
+
+    let retail_patches = extract_patch_list(&r["supported_retail_patches"]);
+    let forever_patches = extract_patch_list(&r["supported_forever_patches"]);
+    let classic_patches = extract_patch_list(&r["supported_classic_patches"]);
+    let mop_patches = extract_patch_list(&r["supported_mop_patches"]);
+    let cata_patches = extract_patch_list(&r["supported_cata_patches"]);
+    let wotlk_patches = extract_patch_list(&r["supported_wotlk_patches"]);
+    let bc_patches = extract_patch_list(&r["supported_bc_patches"]);
+
+    let supports_retail = !retail_patches.is_empty();
+    let supports_forever = !forever_patches.is_empty();
+    let supports_classic_era = !classic_patches.is_empty();
+    let supports_classic_prog = !mop_patches.is_empty()
+        || !cata_patches.is_empty()
+        || !wotlk_patches.is_empty()
+        || !bc_patches.is_empty();
+    let any_tagged =
+        supports_retail || supports_forever || supports_classic_era || supports_classic_prog;
+
+    let norm_flavor = crate::config::normalize_flavor_id(Some(game_flavor));
+    let matches_active_flavor = match norm_flavor {
+        "forever" => supports_forever,
+        "classic_era" => supports_classic_era,
+        "classic" => supports_classic_prog || supports_classic_era,
+        _ => supports_retail || !any_tagged,
+    };
+
+    // Build readable game_version badge, prioritizing the active flavor first
+    let mut tags: Vec<String> = Vec::new();
+    let push_retail = |tags: &mut Vec<String>| {
+        if supports_retail {
+            if let Some(p) = retail_patches.last() {
+                tags.push(format!("Retail ({})", p));
+            } else {
+                tags.push("Retail".to_string());
+            }
+        }
+    };
+    let push_forever = |tags: &mut Vec<String>| {
+        if supports_forever {
+            if let Some(p) = forever_patches.last() {
+                tags.push(format!("WoW Forever ({})", p));
+            } else {
+                tags.push("WoW Forever".to_string());
+            }
+        }
+    };
+    let push_classic_prog = |tags: &mut Vec<String>| {
+        if supports_classic_prog {
+            let patch = mop_patches
+                .last()
+                .or_else(|| cata_patches.last())
+                .or_else(|| wotlk_patches.last())
+                .or_else(|| bc_patches.last());
+            if let Some(p) = patch {
+                tags.push(format!("Classic ({})", p));
+            } else {
+                tags.push("Classic Progression".to_string());
+            }
+        }
+    };
+    let push_classic_era = |tags: &mut Vec<String>| {
+        if supports_classic_era {
+            if let Some(p) = classic_patches.last() {
+                tags.push(format!("Classic Era ({})", p));
+            } else {
+                tags.push("Classic Era".to_string());
+            }
+        }
+    };
+
+    match norm_flavor {
+        "forever" => {
+            push_forever(&mut tags);
+            push_retail(&mut tags);
+            push_classic_prog(&mut tags);
+            push_classic_era(&mut tags);
+        }
+        "classic_era" => {
+            push_classic_era(&mut tags);
+            push_classic_prog(&mut tags);
+            push_retail(&mut tags);
+            push_forever(&mut tags);
+        }
+        "classic" => {
+            push_classic_prog(&mut tags);
+            push_classic_era(&mut tags);
+            push_retail(&mut tags);
+            push_forever(&mut tags);
+        }
+        _ => {
+            push_retail(&mut tags);
+            push_classic_prog(&mut tags);
+            push_classic_era(&mut tags);
+            push_forever(&mut tags);
+        }
+    }
+
+    let game_version = if tags.is_empty() {
+        "Retail".to_string()
+    } else {
+        tags.join(" • ")
+    };
+
+    Some(WagoReleaseEntry {
+        version: AddonVersion {
+            version: label,
+            game_version,
+            download_url: dlink,
+            release_date: created_at,
+            changelog,
+            stability: Some(stability.to_string()),
+        },
+        matches_active_flavor,
+        is_stable,
+        created_at_raw,
+    })
+}
+
+/// Selects the best Wago release matching the active flavor (preferring newest stable,
+/// falling back to newest matching beta/alpha if no stable exists).
+pub fn select_best_wago_release(entries: &[WagoReleaseEntry]) -> Option<&WagoReleaseEntry> {
+    entries
+        .iter()
+        .find(|e| e.matches_active_flavor && e.is_stable)
+        .or_else(|| entries.iter().find(|e| e.matches_active_flavor))
+}
+
 pub async fn fetch_wago_details(
     state: &AppState,
     slug: &str,
@@ -1943,7 +2432,7 @@ pub async fn fetch_wago_details(
         .trim_start_matches("https://addons.wago.io/addons/")
         .trim_end_matches('/');
 
-    let flavor = game_flavor.unwrap_or("retail").to_lowercase();
+    let norm_flavor = crate::config::normalize_flavor_id(game_flavor);
 
     // 1. Fetch Main Addon Details via dynamic Inertia v2
     let main_url = format!("https://addons.wago.io/addons/{}", clean_slug);
@@ -1956,96 +2445,57 @@ pub async fn fetch_wago_details(
         .unwrap_or("")
         .to_string();
 
+    let canonical_slug = addon_obj["slug"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(clean_slug);
     let name = addon_obj["display_name"]
         .as_str()
-        .unwrap_or(clean_slug)
+        .unwrap_or(canonical_slug)
         .to_string();
     let summary = addon_obj["summary"].as_str().unwrap_or("").to_string();
     let author = metadata_obj["owner"]
         .as_str()
         .unwrap_or("Wago Author")
         .to_string();
-    let downloads = metadata_obj["download_count"].as_u64().map(|n| n.to_string());
+    let downloads = metadata_obj["download_count"]
+        .as_u64()
+        .map(format_download_count);
 
     let mut primary_download_url = None;
     let mut latest_version_str = None;
 
     // 2. Fetch Full Versions History via dynamic Inertia v2
-    let versions_url = format!("https://addons.wago.io/addons/{}/versions", clean_slug);
-    let mut versions = Vec::new();
+    let versions_url = format!("https://addons.wago.io/addons/{}/versions", canonical_slug);
+    let mut parsed_entries: Vec<WagoReleaseEntry> = Vec::new();
 
     if let Ok(v_json) = wago_inertia_get(state, &versions_url).await {
         if let Some(releases_data) = v_json["props"]["releases"]["data"].as_array() {
             for r in releases_data {
-                        let label = r["label"].as_str().unwrap_or("").to_string();
-                        let dlink = r["download_link"].as_str().unwrap_or("").to_string();
-                        if label.is_empty() || dlink.is_empty() {
-                            continue;
-                        }
-
-                        let raw_stability = r["stability"].as_str().unwrap_or("stable");
-                        let stability = match raw_stability.to_lowercase().as_str() {
-                            "alpha" => "Alpha",
-                            "beta" => "Beta",
-                            _ => "Release",
-                        };
-
-                        let changelog = r["changelog"].as_str().map(|s| s.to_string());
-                        let created_at = r["created_at"].as_str().map(|s| {
-                            // Extract YYYY-MM-DD
-                            s.split('T').next().unwrap_or(s).to_string()
-                        });
-
-                        // Detect game version compatibility across all 4 supported flavors
-                        let mut game_version = "Retail".to_string();
-                        let has_nonempty = |key: &str| -> bool {
-                            r[key].as_array().map_or(false, |a| !a.is_empty())
-                        };
-                        if has_nonempty("supported_forever_patches") {
-                            game_version = "WoW Forever".to_string();
-                        } else if has_nonempty("supported_mop_patches")
-                            || has_nonempty("supported_cata_patches")
-                            || has_nonempty("supported_wotlk_patches")
-                            || has_nonempty("supported_bc_patches")
-                        {
-                            game_version = "Classic Progression".to_string();
-                        } else if has_nonempty("supported_classic_patches") {
-                            game_version = "Classic Era".to_string();
-                        }
-
-                        let norm_flavor = crate::config::normalize_flavor_id(Some(&flavor));
-                        let is_flavor_match = match norm_flavor {
-                            "forever" => game_version == "WoW Forever",
-                            "classic_era" => game_version == "Classic Era",
-                            "classic" => {
-                                game_version == "Classic Progression" || game_version == "Classic Era"
-                            }
-                            _ => game_version == "Retail",
-                        };
-
-                        if is_flavor_match && primary_download_url.is_none() {
-                            primary_download_url = Some(dlink.clone());
-                            latest_version_str = Some(label.clone());
-                        }
-
-                        versions.push(AddonVersion {
-                            version: label,
-                            game_version,
-                            download_url: dlink,
-                            release_date: created_at,
-                            changelog,
-                            stability: Some(stability.to_string()),
-                        });
+                if let Some(entry) = parse_wago_release_entry(r, norm_flavor) {
+                    parsed_entries.push(entry);
+                }
             }
         }
     }
 
-    // Strict flavor safety: do NOT silently fall back to Retail when another flavor was requested.
+    // Ensure newest releases appear first when ISO-8601 timestamps are present
+    if parsed_entries.iter().any(|e| !e.created_at_raw.is_empty()) {
+        parsed_entries.sort_by(|a, b| b.created_at_raw.cmp(&a.created_at_raw));
+    }
 
-    // Fallback if /versions had no items: use recent_releases for the EXACT active flavor only
-    if versions.is_empty() {
+    if let Some(best) = select_best_wago_release(&parsed_entries) {
+        primary_download_url = Some(best.version.download_url.clone());
+        latest_version_str = Some(best.version.version.clone());
+    }
+
+    let mut versions: Vec<AddonVersion> =
+        parsed_entries.into_iter().map(|e| e.version).collect();
+
+    // Strict flavor safety: if /versions had no matching release for the active flavor,
+    // check metadata.recent_releases for the EXACT active flavor only (never cross-flavor fallback).
+    if primary_download_url.is_none() {
         let releases = &metadata_obj["recent_releases"];
-        let norm_flavor = crate::config::normalize_flavor_id(Some(&flavor));
         let target_rel = match norm_flavor {
             "forever" => releases.get("forever"),
             "classic_era" => releases.get("classic"),
@@ -2062,14 +2512,22 @@ pub async fn fetch_wago_details(
                 if !dlink.is_empty() {
                     primary_download_url = Some(dlink.clone());
                     latest_version_str = Some(label.clone());
-                    versions.push(AddonVersion {
-                        version: label,
-                        game_version: crate::config::flavor_label(Some(norm_flavor)).to_string(),
-                        download_url: dlink,
-                        release_date: metadata_obj["last_update"].as_str().map(|s| s.to_string()),
-                        changelog: rel["changelog"].as_str().map(|s| s.to_string()),
-                        stability: Some("Release".to_string()),
-                    });
+                    if !versions.iter().any(|v| v.version == label && v.download_url == dlink) {
+                        versions.insert(
+                            0,
+                            AddonVersion {
+                                version: label,
+                                game_version: crate::config::flavor_label(Some(norm_flavor))
+                                    .to_string(),
+                                download_url: dlink,
+                                release_date: metadata_obj["last_update"]
+                                    .as_str()
+                                    .map(|s| s.to_string()),
+                                changelog: rel["changelog"].as_str().map(|s| s.to_string()),
+                                stability: Some("Release".to_string()),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -2086,15 +2544,19 @@ pub async fn fetch_wago_details(
 
     let thumbnail = addon_obj["thumbnail_image"]
         .as_str()
+        .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string());
 
+    let canonical_url = canonical_source_url("wago", canonical_slug);
     let website = addon_obj["source_url"]
         .as_str()
         .or_else(|| addon_obj["website"].as_str())
-        .map(|s| s.to_string());
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| canonical_url.clone());
 
     Ok(AddonDetails {
-        id: format!("wago:{}", clean_slug),
+        id: format!("wago:{}", canonical_slug),
         name,
         author,
         summary,
@@ -2104,6 +2566,7 @@ pub async fn fetch_wago_details(
         versions,
         download_url: primary_download_url,
         website_url: website,
+        source_url: canonical_url,
         source: "wago".to_string(),
         downloads,
         latest_version: latest_version_str,

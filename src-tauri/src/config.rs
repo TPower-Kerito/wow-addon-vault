@@ -350,7 +350,14 @@ pub fn save_settings(settings: &Settings) -> Result<Settings, String> {
 pub fn load_addons_for_flavor_in(app_dir: &Path, flavor: &str) -> Vec<Addon> {
     let file = vault_file_for_flavor(app_dir, flavor);
     if let Ok(content) = fs::read_to_string(&file) {
-        if let Ok(addons) = serde_json::from_str::<Vec<Addon>>(&content) {
+        if let Ok(mut addons) = serde_json::from_str::<Vec<Addon>>(&content) {
+            // One-time backfill for vaults saved before the `managed` field existed:
+            // preserve tracking for known remote sources while keeping `local` addons unmanaged.
+            if !content.contains("\"managed\"") && !addons.is_empty() {
+                for a in &mut addons {
+                    a.managed = a.source != "local";
+                }
+            }
             return addons;
         }
     }

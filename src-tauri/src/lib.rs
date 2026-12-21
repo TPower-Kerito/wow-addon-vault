@@ -8,8 +8,8 @@ pub mod state;
 use std::sync::Arc;
 use tauri_plugin_opener::OpenerExt;
 use models::{
-    Addon, AddonDetails, AddonVersion, AppUpdateInfo, FlavorInfo, GitHubRateLimit, ScannedAddon,
-    Settings, WagoSearchResult,
+    Addon, AddonDetails, AddonVersion, AppUpdateInfo, FlavorInfo, GitHubRateLimit, RematchSummary,
+    ScannedAddon, Settings, UpdateCheckResult, WagoSearchResult,
 };
 use state::AppState;
 
@@ -80,16 +80,31 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
         }
     }
 
-    // Auto-sanitize update flags (e.g. if an addon has no remote release or versions match normalized)
+    // Auto-sanitize update flags & flavor-specific TOC interface versions
     let mut modified = false;
     let mut cleaned_addons = addons;
     for a in &mut cleaned_addons {
+        if !a.managed && a.has_update {
+            a.has_update = false;
+            modified = true;
+        }
         if a.has_update {
             if a.download_url.is_none()
                 || a.latest_version.is_none()
                 || !is_version_newer(a.installed_version.as_deref(), a.latest_version.as_deref())
             {
                 a.has_update = false;
+                modified = true;
+            }
+        }
+        if let Some(ifaces) = &a.interface_versions {
+            let filtered = scanner::filter_and_prioritize_interfaces(ifaces, Some(active_flavor));
+            if filtered != *ifaces {
+                a.interface_versions = if filtered.is_empty() {
+                    None
+                } else {
+                    Some(filtered)
+                };
                 modified = true;
             }
         }
@@ -192,6 +207,10 @@ async fn import_scanned_addons(
                 existing.source = new_addon.source;
                 existing.id = new_addon.id;
                 existing.repo = new_addon.repo;
+                existing.managed = true;
+            }
+            if new_addon.fingerprint.is_some() {
+                existing.fingerprint = new_addon.fingerprint;
             }
             if existing.interface_versions.is_none() && new_addon.interface_versions.is_some() {
                 existing.interface_versions = new_addon.interface_versions;
@@ -265,6 +284,12 @@ async fn get_addon_details(
     if clean_id.starts_with("tukui:") || clean_id == "elvui" || clean_id == "tukui" {
         let slug = clean_id.trim_start_matches("tukui:");
         if let Ok(t) = sources::fetch_tukui_addon(state.inner(), slug).await {
+            let canonical_url = sources::canonical_source_url("tukui", &t.slug);
+            let website_url = t
+                .web_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| canonical_url.clone());
             return Ok(AddonDetails {
                 id: format!("tukui:{}", t.slug),
                 name: t.name.clone(),
@@ -282,7 +307,8 @@ async fn get_addon_details(
                     stability: Some("Release".to_string()),
                 }],
                 download_url: Some(t.url),
-                website_url: t.web_url,
+                website_url,
+                source_url: canonical_url,
                 source: "tukui".to_string(),
                 downloads: Some("Tukui Official".to_string()),
                 latest_version: Some(t.version),
@@ -300,44 +326,22 @@ async fn get_addon_details(
         }
     }
 
-    // 3. GitHub check
+    // 3. GitHub check (full release history + canonical source_url)
     if clean_id.starts_with("github:") {
         let repo = clean_id.trim_start_matches("github:");
-        if let Ok(gh) = sources::fetch_github_release(
+        if let Ok(details) = sources::fetch_github_details(
             state.inner(),
             repo,
             settings.github_token.as_deref(),
             Some(active_flavor),
-            None,
         )
         .await
         {
-            return Ok(AddonDetails {
-                id: format!("github:{}", gh.repo),
-                name: gh.name,
-                author: gh.author,
-                summary: gh.summary.clone(),
-                description: gh.summary,
-                image_url: None,
-                screenshots: Vec::new(),
-                versions: vec![AddonVersion {
-                    version: gh.version.clone(),
-                    game_version: active_label.clone(),
-                    download_url: gh.download_url.clone(),
-                    release_date: gh.release_date,
-                    changelog: gh.changelog,
-                    stability: Some(gh.stability),
-                }],
-                download_url: Some(gh.download_url),
-                website_url: Some(format!("https://github.com/{}", gh.repo)),
-                source: "github".to_string(),
-                downloads: None,
-                latest_version: Some(gh.version),
-            });
+            return Ok(details);
         }
     }
 
-    // 3. Wago / local details
+    // 4. Wago / local details
     let slug = slug_or_id
         .trim_start_matches("wago:")
         .trim_start_matches("local:")
@@ -353,6 +357,17 @@ async fn get_addon_details(
                     || a.wago_slug.as_deref() == Some(slug)
                     || a.name.to_lowercase() == slug.to_lowercase()
             }) {
+                let canonical_url = if let Some(r) = &local.repo {
+                    sources::canonical_source_url("github", r)
+                } else if let Some(ws) = &local.wago_slug {
+                    sources::canonical_source_url("wago", ws)
+                } else if let Some(wi) = &local.wowi_id {
+                    sources::canonical_source_url("wowi", wi)
+                } else if local.source == "tukui" {
+                    sources::canonical_source_url("tukui", &local.id)
+                } else {
+                    None
+                };
                 Ok(AddonDetails {
                     id: local.id.clone(),
                     name: local.name.clone(),
@@ -379,7 +394,8 @@ async fn get_addon_details(
                         })
                         .unwrap_or_default(),
                     download_url: local.download_url.clone(),
-                    website_url: local.repo.as_ref().map(|r| format!("https://github.com/{}", r)),
+                    website_url: canonical_url.clone(),
+                    source_url: canonical_url,
                     source: local.source.clone(),
                     downloads: None,
                     latest_version: local
@@ -433,6 +449,10 @@ async fn add_addon_from_github(
         ignored: None,
         release_channel: None,
         interface_versions: None,
+        managed: true,
+        fingerprint: None,
+        hidden: false,
+        last_check_error: None,
     };
 
     let _guard = state.vault_lock.lock().await;
@@ -512,6 +532,10 @@ async fn add_addon_from_tukui(
         ignored: None,
         release_channel: None,
         interface_versions: None,
+        managed: true,
+        fingerprint: None,
+        hidden: false,
+        last_check_error: None,
     };
 
     let _guard = state.vault_lock.lock().await;
@@ -680,6 +704,23 @@ async fn link_addon_source(
         return Err("Invalid source type. Supported: github, wago, tukui, wowi".to_string());
     }
 
+    item.managed = true;
+    item.last_check_error = None;
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    if !active_wow_path.trim().is_empty() && !item.folders.is_empty() {
+        let p = std::path::Path::new(active_wow_path.trim());
+        let addons_dir = if p.ends_with("AddOns") {
+            p.to_path_buf()
+        } else {
+            p.join("Interface").join("AddOns")
+        };
+        if let Some(fp) =
+            scanner::compute_addon_fingerprint(&addons_dir, &item.folders, Some(active_flavor))
+        {
+            item.fingerprint = Some(fp);
+        }
+    }
+
     let _guard = state.vault_lock.lock().await;
     let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
@@ -732,6 +773,10 @@ async fn install_specific_version(
                 ignored: None,
                 release_channel: None,
                 interface_versions: None,
+                managed: true,
+                fingerprint: None,
+                hidden: false,
+                last_check_error: None,
             }
         };
         (settings, active_flavor, active_wow_path, target)
@@ -987,7 +1032,7 @@ async fn install_or_update(
 #[tauri::command]
 async fn check_all_updates(
     state: tauri::State<'_, Arc<AppState>>,
-) -> Result<Vec<Addon>, String> {
+) -> Result<UpdateCheckResult, String> {
     let (settings, active_flavor, addons) = {
         let _guard = state.vault_lock.lock().await;
         let s = config::load_settings();
@@ -999,6 +1044,7 @@ async fn check_all_updates(
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut join_set = tokio::task::JoinSet::new();
 
+    // (idx, addon, was_checked, had_error, was_skipped_unmanaged)
     for (idx, mut addon) in addons.into_iter().enumerate() {
         let sem = semaphore.clone();
         let app_state = state.inner().clone();
@@ -1010,39 +1056,73 @@ async fn check_all_updates(
 
             if addon.ignored.unwrap_or(false) {
                 addon.has_update = false;
-                return (idx, addon);
+                addon.last_check_error = None;
+                return (idx, addon, false, false, false);
             }
 
+            if !addon.managed || addon.source == "local" {
+                addon.has_update = false;
+                return (idx, addon, false, false, true);
+            }
+
+            let mut failed = false;
+
             if addon.source == "github" {
-                if let Some(repo) = &addon.repo {
-                    if let Ok(upd) = sources::fetch_github_update(
+                if let Some(repo) = addon.repo.clone() {
+                    match sources::fetch_github_update(
                         &app_state,
-                        repo,
+                        &repo,
                         token.as_deref(),
                         Some(flavor.as_str()),
                         addon.release_channel.as_deref(),
                     )
                     .await
                     {
-                        let has_new =
-                            is_version_newer(addon.installed_version.as_deref(), Some(&upd.version));
-                        addon.latest_version = Some(upd.version);
-                        addon.download_url = Some(upd.download_url);
-                        if upd.release_date.is_some() {
-                            addon.updated_at = upd.release_date;
+                        Ok(upd) => {
+                            let has_new = is_version_newer(
+                                addon.installed_version.as_deref(),
+                                Some(&upd.version),
+                            );
+                            addon.latest_version = Some(upd.version);
+                            addon.download_url = Some(upd.download_url);
+                            if upd.release_date.is_some() {
+                                addon.updated_at = upd.release_date;
+                            }
+                            addon.has_update = has_new;
+                            addon.last_check_error = None;
                         }
-                        addon.has_update = has_new;
+                        Err(err) => {
+                            addon.last_check_error = Some(err);
+                            addon.has_update = false;
+                            failed = true;
+                        }
                     }
+                } else {
+                    addon.last_check_error =
+                        Some("Missing GitHub repository link.".to_string());
+                    addon.has_update = false;
+                    failed = true;
                 }
             } else if addon.source == "tukui" {
                 let slug = addon.id.trim_start_matches("tukui:").to_string();
-                if let Ok(t) = sources::fetch_tukui_addon(&app_state, &slug).await {
-                    let has_new = is_version_newer(addon.installed_version.as_deref(), Some(&t.version));
-                    addon.latest_version = Some(t.version);
-                    addon.download_url = Some(t.url);
-                    addon.has_update = has_new;
-                    if addon.image_url.is_none() && t.logo_url.is_some() {
-                        addon.image_url = t.logo_url;
+                match sources::fetch_tukui_addon(&app_state, &slug).await {
+                    Ok(t) => {
+                        let has_new = is_version_newer(
+                            addon.installed_version.as_deref(),
+                            Some(&t.version),
+                        );
+                        addon.latest_version = Some(t.version);
+                        addon.download_url = Some(t.url);
+                        addon.has_update = has_new;
+                        addon.last_check_error = None;
+                        if addon.image_url.is_none() && t.logo_url.is_some() {
+                            addon.image_url = t.logo_url;
+                        }
+                    }
+                    Err(err) => {
+                        addon.last_check_error = Some(err);
+                        addon.has_update = false;
+                        failed = true;
                     }
                 }
             } else if addon.source == "wowi" {
@@ -1050,59 +1130,573 @@ async fn check_all_updates(
                     .wowi_id
                     .clone()
                     .unwrap_or_else(|| addon.id.trim_start_matches("wowi:").to_string());
-                if let Ok(wowi_addon) =
-                    sources::fetch_wowi_addon(&app_state, &wowi_id, Some(flavor.as_str())).await
-                {
-                    let has_new = is_version_newer(
-                        addon.installed_version.as_deref(),
-                        wowi_addon.latest_version.as_deref(),
-                    ) && wowi_addon.download_url.is_some();
-                    addon.latest_version = wowi_addon.latest_version;
-                    addon.download_url = wowi_addon.download_url;
-                    addon.has_update = has_new;
-                    if addon.image_url.is_none() && wowi_addon.image_url.is_some() {
-                        addon.image_url = wowi_addon.image_url;
+                match sources::fetch_wowi_addon(&app_state, &wowi_id, Some(flavor.as_str())).await {
+                    Ok(wowi_addon) => {
+                        let has_new = is_version_newer(
+                            addon.installed_version.as_deref(),
+                            wowi_addon.latest_version.as_deref(),
+                        ) && wowi_addon.download_url.is_some();
+                        addon.latest_version = wowi_addon.latest_version;
+                        addon.download_url = wowi_addon.download_url;
+                        addon.has_update = has_new;
+                        addon.last_check_error = None;
+                        if addon.image_url.is_none() && wowi_addon.image_url.is_some() {
+                            addon.image_url = wowi_addon.image_url;
+                        }
+                    }
+                    Err(err) => {
+                        addon.last_check_error = Some(err);
+                        addon.has_update = false;
+                        failed = true;
                     }
                 }
             } else if addon.source == "wago" {
-                if let Some(slug) = &addon.wago_slug {
-                    if let Ok(wago_addon) =
-                        sources::fetch_wago_addon(&app_state, slug, Some(flavor.as_str())).await
+                if let Some(slug) = addon.wago_slug.clone() {
+                    match sources::fetch_wago_addon(&app_state, &slug, Some(flavor.as_str())).await
                     {
-                        let has_new = is_version_newer(
-                            addon.installed_version.as_deref(),
-                            wago_addon.latest_version.as_deref(),
-                        ) && wago_addon.download_url.is_some();
+                        Ok(wago_addon) => {
+                            let has_new = is_version_newer(
+                                addon.installed_version.as_deref(),
+                                wago_addon.latest_version.as_deref(),
+                            ) && wago_addon.download_url.is_some();
 
-                        addon.latest_version = wago_addon.latest_version;
-                        addon.download_url = wago_addon.download_url;
-                        addon.has_update = has_new;
-                        if addon.image_url.is_none() && wago_addon.image_url.is_some() {
-                            addon.image_url = wago_addon.image_url;
+                            addon.latest_version = wago_addon.latest_version;
+                            addon.download_url = wago_addon.download_url;
+                            addon.has_update = has_new;
+                            addon.last_check_error = None;
+                            if addon.image_url.is_none() && wago_addon.image_url.is_some() {
+                                addon.image_url = wago_addon.image_url;
+                            }
                         }
-                    } else if addon.download_url.is_none() || addon.latest_version.is_none() {
-                        addon.has_update = false;
+                        Err(err) => {
+                            let formatted = if err.contains("404") {
+                                format!(
+                                    "Wago 404 for slug '{}' (broken/legacy link — run Rematch Sources)",
+                                    slug
+                                )
+                            } else {
+                                err
+                            };
+                            addon.last_check_error = Some(formatted);
+                            addon.has_update = false;
+                            failed = true;
+                        }
                     }
+                } else {
+                    addon.last_check_error =
+                        Some("Missing Wago slug — run Rematch Sources.".to_string());
+                    addon.has_update = false;
+                    failed = true;
                 }
+            } else {
+                addon.last_check_error = Some(format!("Unknown addon source '{}'.", addon.source));
+                addon.has_update = false;
+                failed = true;
             }
 
-            (idx, addon)
+            (idx, addon, true, failed, false)
         });
     }
 
     let mut indexed_addons: Vec<(usize, Addon)> = Vec::new();
+    let mut checked = 0usize;
+    let mut failed_count = 0usize;
+    let mut skipped_unmanaged = 0usize;
+
     while let Some(res) = join_set.join_next().await {
-        if let Ok(item) = res {
-            indexed_addons.push(item);
+        if let Ok((idx, addon, was_checked, had_err, was_skipped)) = res {
+            if was_checked {
+                checked += 1;
+            }
+            if had_err {
+                failed_count += 1;
+            }
+            if was_skipped {
+                skipped_unmanaged += 1;
+            }
+            indexed_addons.push((idx, addon));
         }
     }
 
     indexed_addons.sort_by_key(|(idx, _)| *idx);
     let final_addons: Vec<Addon> = indexed_addons.into_iter().map(|(_, a)| a).collect();
+    let updates_available = final_addons
+        .iter()
+        .filter(|a| a.managed && !a.ignored.unwrap_or(false) && a.has_update)
+        .count();
 
     let _guard = state.vault_lock.lock().await;
     config::save_addons_for_flavor(active_flavor, &final_addons)?;
-    Ok(final_addons)
+    Ok(UpdateCheckResult {
+        addons: final_addons,
+        checked,
+        updates_available,
+        failed_count,
+        skipped_unmanaged,
+    })
+}
+
+fn normalize_match_key(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+/// Re-reads local `.toc` metadata (`X-Wago-ID`, `X-WoWI-ID`, `X-Tukui-ProjectID`, and local
+/// `X-Curse-Project-ID` cross-referenced against `addons.csv`), repairs broken `404` / legacy
+/// Wago slugs, and backfills missing thumbnails (`GatherMate2`, `KeystoneLoot`, `MiniCC`, etc.).
+/// Strictly ZERO CurseForge or Overwolf network requests.
+#[tauri::command]
+async fn rematch_addon_sources(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<RematchSummary, String> {
+    let (settings, active_flavor, active_wow_path, addons) = {
+        let _guard = state.vault_lock.lock().await;
+        let s = config::load_settings();
+        let f = config::normalize_flavor_id(s.game_flavor.as_deref());
+        let p = config::resolve_active_wow_path(&s);
+        let list = config::load_addons_for_flavor(f);
+        (s, f, p, list)
+    };
+
+    let addons_dir = if !active_wow_path.trim().is_empty() {
+        let p = std::path::Path::new(active_wow_path.trim());
+        let dir = if p.ends_with("AddOns") {
+            p.to_path_buf()
+        } else {
+            p.join("Interface").join("AddOns")
+        };
+        if dir.exists() {
+            Some(dir)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (_, catalogue_index) =
+        sources::get_addon_catalogue_with_index(state.inner(), settings.github_token.as_deref())
+            .await;
+    let wowi_list = sources::get_wowi_filelist(state.inner()).await;
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+    let cat_arc = std::sync::Arc::new(catalogue_index);
+    let wowi_arc = std::sync::Arc::new(wowi_list);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, mut addon) in addons.into_iter().enumerate() {
+        let sem = semaphore.clone();
+        let app_state = state.inner().clone();
+        let flavor = active_flavor.to_string();
+        let dir_opt = addons_dir.clone();
+        let cat = cat_arc.clone();
+        let wowi_items = wowi_arc.clone();
+
+        join_set.spawn(async move {
+            let _permit = sem.acquire().await;
+
+            let mut was_rematched = false;
+            let mut thumb_backfilled = false;
+
+            // Step 1: Re-read local `.toc` metadata from disk if available
+            let mut toc_wago_id: Option<String> = None;
+            let mut toc_curse_id: Option<String> = None;
+            let mut toc_wowi_id: Option<String> = None;
+            let mut toc_tukui_id: Option<String> = None;
+            let mut toc_interfaces: Vec<String> = Vec::new();
+
+            if let Some(dir) = &dir_opt {
+                for folder in &addon.folders {
+                    let fpath = dir.join(folder);
+                    if let Some(info) =
+                        scanner::parse_addon_dir_for_flavor(&fpath, folder, Some(flavor.as_str()))
+                    {
+                        if toc_wago_id.is_none() {
+                            toc_wago_id = info.wago_id;
+                        }
+                        if toc_curse_id.is_none() {
+                            toc_curse_id = info.curse_id;
+                        }
+                        if toc_wowi_id.is_none() {
+                            toc_wowi_id = info.wowi_id;
+                        }
+                        if toc_tukui_id.is_none() {
+                            toc_tukui_id = info.tukui_id;
+                        }
+                        for iv in info.interface_versions {
+                            if !toc_interfaces.contains(&iv) {
+                                toc_interfaces.push(iv);
+                            }
+                        }
+                    }
+                }
+                if !toc_interfaces.is_empty() {
+                    addon.interface_versions = Some(scanner::filter_and_prioritize_interfaces(
+                        &toc_interfaces,
+                        Some(flavor.as_str()),
+                    ));
+                }
+                if let Some(fp) =
+                    scanner::compute_addon_fingerprint(dir, &addon.folders, Some(flavor.as_str()))
+                {
+                    addon.fingerprint = Some(fp);
+                }
+            }
+
+            // Step 2: Detect whether this addon has a broken/legacy link that needs repair
+            let has_broken_error = addon
+                .last_check_error
+                .as_deref()
+                .map(|e| e.contains("404") || e.contains("not found") || e.contains("Missing"))
+                .unwrap_or(false);
+
+            let mut wago_broken = false;
+            if addon.source == "wago" && !has_broken_error {
+                if let Some(slug) = &addon.wago_slug {
+                    if let Err(err) =
+                        sources::fetch_wago_details(&app_state, slug, Some(flavor.as_str())).await
+                    {
+                        if err.contains("404") {
+                            wago_broken = true;
+                        }
+                    }
+                } else {
+                    wago_broken = true;
+                }
+            }
+
+            let needs_repair = has_broken_error || wago_broken || addon.source == "local";
+
+            if needs_repair {
+                let primary_folder = addon
+                    .folders
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or(addon.name.as_str());
+
+                // 2a. Tukui / ElvUI check
+                let is_elvui = primary_folder.eq_ignore_ascii_case("elvui")
+                    || addon.name.eq_ignore_ascii_case("elvui");
+                let is_tukui = primary_folder.eq_ignore_ascii_case("tukui")
+                    || addon.name.eq_ignore_ascii_case("tukui");
+
+                if is_elvui || is_tukui {
+                    let slug = if is_elvui { "elvui" } else { "tukui" };
+                    addon.source = "tukui".to_string();
+                    addon.id = format!("tukui:{}", slug);
+                    addon.repo = None;
+                    addon.wago_slug = None;
+                    addon.managed = true;
+                    addon.last_check_error = None;
+                    if addon.image_url.is_none() {
+                        addon.image_url = Some(if is_elvui {
+                            "https://storage.tukui.org/ElvUI-Logo.png".to_string()
+                        } else {
+                            "https://storage.tukui.org/Tukui-Logo.png".to_string()
+                        });
+                        thumb_backfilled = true;
+                    }
+                    was_rematched = true;
+                } else if let Some(entry) = cat
+                    .lookup_full(
+                        toc_curse_id.as_deref(),
+                        toc_wago_id.as_deref(),
+                        toc_wowi_id.as_deref(),
+                        primary_folder,
+                    )
+                    .or_else(|| {
+                        cat.lookup_full(
+                            toc_curse_id.as_deref(),
+                            toc_wago_id.as_deref(),
+                            toc_wowi_id.as_deref(),
+                            &addon.name,
+                        )
+                    })
+                {
+                    // 2b. GitHub Catalogue match (including local X-Curse-Project-ID cross-reference)
+                    if sources::catalogue_entry_supports_flavor(entry, &flavor) {
+                        addon.source = "github".to_string();
+                        addon.id = format!("github:{}", entry.full_name);
+                        addon.repo = Some(entry.full_name.clone());
+                        if entry.wago_id.is_some() {
+                            addon.wago_slug = entry.wago_id.clone();
+                        }
+                        if entry.wowi_id.is_some() {
+                            addon.wowi_id = entry.wowi_id.clone();
+                        }
+                        addon.managed = true;
+                        addon.last_check_error = None;
+                        was_rematched = true;
+                    }
+                } else if let Some(wid) = &toc_wago_id {
+                    // 2c. Direct X-Wago-ID from local `.toc`
+                    if let Ok(wago_det) =
+                        sources::fetch_wago_details(&app_state, wid, Some(flavor.as_str())).await
+                    {
+                        let real_slug = wago_det.id.trim_start_matches("wago:").to_string();
+                        addon.source = "wago".to_string();
+                        addon.id = wago_det.id;
+                        addon.wago_slug = Some(real_slug);
+                        addon.repo = None;
+                        addon.managed = true;
+                        addon.last_check_error = None;
+                        if wago_det.download_url.is_some() {
+                            addon.download_url = wago_det.download_url;
+                        }
+                        if wago_det.latest_version.is_some() {
+                            addon.latest_version = wago_det.latest_version;
+                        }
+                        if addon.image_url.is_none() && wago_det.image_url.is_some() {
+                            addon.image_url = wago_det.image_url;
+                            thumb_backfilled = true;
+                        }
+                        was_rematched = true;
+                    }
+                } else if let Some(wowi) = &toc_wowi_id {
+                    // 2d. Direct X-WoWI-ID from local `.toc`
+                    let clean_wowi = wowi.trim();
+                    if !clean_wowi.is_empty() && clean_wowi != "0" {
+                        addon.source = "wowi".to_string();
+                        addon.id = format!("wowi:{}", clean_wowi);
+                        addon.wowi_id = Some(clean_wowi.to_string());
+                        addon.repo = None;
+                        addon.wago_slug = None;
+                        addon.managed = true;
+                        addon.last_check_error = None;
+                        was_rematched = true;
+                    }
+                }
+
+                // 2e. Exact title/slug search on Wago (for broken legacy slugs or unmatched addons)
+                if !was_rematched {
+                    let target_key = normalize_match_key(&addon.name);
+                    let folder_key = normalize_match_key(primary_folder);
+                    if let Ok(results) = sources::browse_wago(
+                        &app_state,
+                        1,
+                        Some(addon.name.clone()),
+                        None,
+                        Some(flavor.as_str()),
+                    )
+                    .await
+                    {
+                        if let Some(exact) = results.into_iter().find(|r| {
+                            let rk = normalize_match_key(&r.name);
+                            let sk = normalize_match_key(&r.slug);
+                            (!target_key.is_empty() && (rk == target_key || sk == target_key))
+                                || (!folder_key.is_empty() && (rk == folder_key || sk == folder_key))
+                        }) {
+                            if let Ok(wago_det) = sources::fetch_wago_details(
+                                &app_state,
+                                &exact.slug,
+                                Some(flavor.as_str()),
+                            )
+                            .await
+                            {
+                                if wago_det.download_url.is_some() {
+                                    let real_slug =
+                                        wago_det.id.trim_start_matches("wago:").to_string();
+                                    addon.source = "wago".to_string();
+                                    addon.id = wago_det.id;
+                                    addon.wago_slug = Some(real_slug);
+                                    addon.repo = None;
+                                    addon.managed = true;
+                                    addon.last_check_error = None;
+                                    addon.latest_version = wago_det.latest_version;
+                                    addon.download_url = wago_det.download_url;
+                                    if addon.image_url.is_none() {
+                                        let img = wago_det.image_url.or(exact.image_url);
+                                        if img.is_some() {
+                                            addon.image_url = img;
+                                            thumb_backfilled = true;
+                                        }
+                                    }
+                                    was_rematched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2f. Exact title match in WoWInterface filelist cache
+                if !was_rematched {
+                    let target_key = normalize_match_key(&addon.name);
+                    let folder_key = normalize_match_key(primary_folder);
+                    if let Some(wowi_item) = wowi_items.iter().find(|item| {
+                        sources::wowi_supports_flavor(&item.game_versions, &flavor)
+                            && ({
+                                let tk = normalize_match_key(&item.title);
+                                (!target_key.is_empty() && tk == target_key)
+                                    || (!folder_key.is_empty() && tk == folder_key)
+                            })
+                    }) {
+                        addon.source = "wowi".to_string();
+                        addon.id = format!("wowi:{}", wowi_item.id);
+                        addon.wowi_id = Some(wowi_item.id.to_string());
+                        addon.repo = None;
+                        addon.wago_slug = None;
+                        addon.managed = true;
+                        addon.last_check_error = None;
+                        was_rematched = true;
+                    }
+                }
+
+                // If it was a broken legacy Wago slug and couldn't be rematched anywhere,
+                // demote to unmanaged local so it stops causing 404 errors every update check.
+                if !was_rematched && (wago_broken || (has_broken_error && addon.source == "wago")) {
+                    addon.source = "local".to_string();
+                    addon.wago_slug = None;
+                    addon.managed = false;
+                    addon.has_update = false;
+                }
+            }
+
+            // Step 3: Backfill missing thumbnail for managed addons (e.g. GitHub-sourced GatherMate2, KeystoneLoot, MiniCC)
+            if addon.image_url.is_none() && addon.source != "local" {
+                let target_key = normalize_match_key(&addon.name);
+                if let Some(wslug) = addon.wago_slug.clone().or(toc_wago_id) {
+                    if let Ok(det) =
+                        sources::fetch_wago_details(&app_state, &wslug, Some(flavor.as_str()))
+                            .await
+                    {
+                        if let Some(img) = det.image_url {
+                            addon.image_url = Some(img);
+                            thumb_backfilled = true;
+                        }
+                    }
+                }
+                if addon.image_url.is_none() && !target_key.is_empty() {
+                    if let Ok(results) = sources::browse_wago(
+                        &app_state,
+                        1,
+                        Some(addon.name.clone()),
+                        None,
+                        Some(flavor.as_str()),
+                    )
+                    .await
+                    {
+                        if let Some(exact) = results.into_iter().find(|r| {
+                            let rk = normalize_match_key(&r.name);
+                            let sk = normalize_match_key(&r.slug);
+                            (rk == target_key || sk == target_key) && r.image_url.is_some()
+                        }) {
+                            addon.image_url = exact.image_url;
+                            thumb_backfilled = true;
+                        }
+                    }
+                }
+            }
+
+            // Suppress unused variable warning for toc_tukui_id if not needed beyond above
+            let _ = toc_tukui_id;
+
+            (idx, addon, was_rematched, thumb_backfilled)
+        });
+    }
+
+    let mut indexed: Vec<(usize, Addon)> = Vec::new();
+    let mut rematched = 0usize;
+    let mut thumbnails_backfilled = 0usize;
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, addon, did_rematch, did_thumb)) = res {
+            if did_rematch {
+                rematched += 1;
+            }
+            if did_thumb {
+                thumbnails_backfilled += 1;
+            }
+            indexed.push((idx, addon));
+        }
+    }
+
+    indexed.sort_by_key(|(idx, _)| *idx);
+
+    // Deduplicate by id after rematching
+    let mut deduped: Vec<Addon> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for (_, a) in indexed {
+        if seen_ids.insert(a.id.clone()) {
+            deduped.push(a);
+        }
+    }
+
+    let total = deduped.len();
+    let still_unmatched = deduped
+        .iter()
+        .filter(|a| !a.managed || a.source == "local")
+        .count();
+
+    let _guard = state.vault_lock.lock().await;
+    config::save_addons_for_flavor(active_flavor, &deduped)?;
+
+    Ok(RematchSummary {
+        addons: deduped,
+        total,
+        rematched,
+        thumbnails_backfilled,
+        still_unmatched,
+    })
+}
+
+#[tauri::command]
+async fn adopt_addon(
+    state: tauri::State<'_, Arc<AppState>>,
+    addon_id: String,
+    managed: bool,
+) -> Result<Addon, String> {
+    let _guard = state.vault_lock.lock().await;
+    let settings = config::load_settings();
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    let mut addons = config::load_addons_for_flavor(active_flavor);
+    let idx = addons
+        .iter()
+        .position(|a| a.id == addon_id)
+        .ok_or_else(|| "Addon not found.".to_string())?;
+
+    addons[idx].managed = managed;
+    if !managed {
+        addons[idx].has_update = false;
+    } else if !active_wow_path.trim().is_empty() && !addons[idx].folders.is_empty() {
+        let p = std::path::Path::new(active_wow_path.trim());
+        let addons_dir = if p.ends_with("AddOns") {
+            p.to_path_buf()
+        } else {
+            p.join("Interface").join("AddOns")
+        };
+        if let Some(fp) = scanner::compute_addon_fingerprint(
+            &addons_dir,
+            &addons[idx].folders,
+            Some(active_flavor),
+        ) {
+            addons[idx].fingerprint = Some(fp);
+        }
+    }
+    config::save_addons_for_flavor(active_flavor, &addons)?;
+    Ok(addons[idx].clone())
+}
+
+#[tauri::command]
+async fn toggle_addon_hidden(
+    state: tauri::State<'_, Arc<AppState>>,
+    addon_id: String,
+    hidden: bool,
+) -> Result<Addon, String> {
+    let _guard = state.vault_lock.lock().await;
+    let settings = config::load_settings();
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let mut addons = config::load_addons_for_flavor(active_flavor);
+    let idx = addons
+        .iter()
+        .position(|a| a.id == addon_id)
+        .ok_or_else(|| "Addon not found.".to_string())?;
+
+    addons[idx].hidden = hidden;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
+    Ok(addons[idx].clone())
 }
 
 #[tauri::command]
@@ -1517,6 +2111,9 @@ pub fn run() {
             install_specific_version,
             install_or_update,
             check_all_updates,
+            rematch_addon_sources,
+            adopt_addon,
+            toggle_addon_hidden,
             delete_addon,
             open_addons_folder,
             open_addon_folder,
@@ -1614,6 +2211,7 @@ mod tests {
                 wowi_id: None,
                 tukui_id: None,
                 interface_versions: vec!["110105".to_string()],
+                fingerprint: None,
             },
             ScannedAddon {
                 folder_name: "ElvUI".to_string(),
@@ -1627,6 +2225,7 @@ mod tests {
                 wowi_id: None,
                 tukui_id: None,
                 interface_versions: vec!["110105".to_string()],
+                fingerprint: None,
             },
         ];
 
@@ -2080,6 +2679,10 @@ mod tests {
             ignored: None,
             release_channel: None,
             interface_versions: None,
+            managed: true,
+            fingerprint: None,
+            hidden: false,
+            last_check_error: None,
         }];
         std::fs::write(
             app_dir.join("addons.json"),
@@ -2173,6 +2776,10 @@ mod tests {
             ignored: None,
             release_channel: None,
             interface_versions: Some(vec!["110105".to_string()]),
+            managed: true,
+            fingerprint: None,
+            hidden: false,
+            last_check_error: None,
         };
 
         let forever_addon = Addon {
@@ -2194,6 +2801,10 @@ mod tests {
             ignored: None,
             release_channel: None,
             interface_versions: Some(vec!["16001".to_string()]),
+            managed: true,
+            fingerprint: None,
+            hidden: false,
+            last_check_error: None,
         };
 
         config::save_addons_for_flavor_in(&tmp, "retail", &[retail_addon]).unwrap();
@@ -2372,6 +2983,7 @@ mod tests {
             wowi_id: Some("3826".to_string()),
             tukui_id: None,
             interface_versions: vec!["110002".to_string()],
+            fingerprint: None,
         }];
         let converted = scanner::convert_scanned_to_addons(scanned);
         assert_eq!(converted.len(), 1);
@@ -2462,5 +3074,262 @@ mod tests {
         assert!(validate_external_url("cmd:///c/calc").is_err());
         assert!(validate_external_url("data:text/html,<script>alert(1)</script>").is_err());
         assert!(validate_external_url("").is_err());
+    }
+
+    #[test]
+    fn test_wago_multi_flavor_retail_selection_and_toc_interface_prioritization() {
+        // Real-world Wago /versions payload (VuhDo / BuffReminders / Targeted Spells):
+        // Multi-flavor zip supports BOTH Retail (12.1.7) and WoW Forever (1.60.1).
+        let releases = vec![
+            serde_json::json!({
+                "label": "v3.227-vanilla-classic",
+                "stability": "stable",
+                "download_link": "https://addons.wago.io/download/classic",
+                "created_at": "2026-12-20T12:00:00Z",
+                "supported_retail_patches": null,
+                "supported_forever_patches": null,
+                "supported_classic_patches": ["1.15.9"]
+            }),
+            serde_json::json!({
+                "label": "v3.227-forever-only",
+                "stability": "stable",
+                "download_link": "https://addons.wago.io/download/forever-only",
+                "created_at": "2026-12-20T11:00:00Z",
+                "supported_retail_patches": null,
+                "supported_forever_patches": ["1.60.1"],
+                "supported_classic_patches": null
+            }),
+            serde_json::json!({
+                "label": "v3.227",
+                "stability": "stable",
+                "download_link": "https://addons.wago.io/download/retail-and-forever",
+                "created_at": "2026-12-20T10:00:00Z",
+                "supported_retail_patches": ["12.1.7"],
+                "supported_forever_patches": ["1.60.1"],
+                "supported_classic_patches": null
+            }),
+        ];
+
+        let retail_entries: Vec<_> = releases
+            .iter()
+            .filter_map(|r| sources::parse_wago_release_entry(r, "retail"))
+            .collect();
+        assert_eq!(retail_entries.len(), 3);
+        // Classic-only and Forever-only must NOT match Retail
+        assert!(!retail_entries[0].matches_active_flavor);
+        assert!(!retail_entries[1].matches_active_flavor);
+        // Multi-flavor Retail+Forever MUST match Retail
+        assert!(retail_entries[2].matches_active_flavor);
+
+        let best_retail = sources::select_best_wago_release(&retail_entries).unwrap();
+        assert_eq!(best_retail.version.version, "v3.227");
+        assert_eq!(
+            best_retail.version.download_url,
+            "https://addons.wago.io/download/retail-and-forever"
+        );
+        assert!(best_retail.version.game_version.starts_with("Retail (12.1.7)"));
+
+        // Forever-only addon must NEVER match Retail
+        let forever_only = vec![retail_entries[1].clone()];
+        assert!(sources::select_best_wago_release(&forever_only).is_none());
+
+        // Multi-interface `.toc` (TargetedSpells: `120007, 120100, 16001`) prioritizes active flavor
+        let raw_ifaces = vec![
+            "120007".to_string(),
+            "120100".to_string(),
+            "16001".to_string(),
+        ];
+        assert_eq!(
+            scanner::filter_and_prioritize_interfaces(&raw_ifaces, Some("retail")),
+            vec!["120007".to_string(), "120100".to_string()]
+        );
+        assert_eq!(
+            scanner::filter_and_prioritize_interfaces(&raw_ifaces, Some("forever")),
+            vec!["16001".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_wowi_null_fields_deserialization_and_retail_filtering() {
+        // Real-world api.mmoui.com/v4/game/WOW/filelist.json contains 3,277 items with `gameVersions: null`
+        let payload = r#"[
+            {
+                "id": 3896,
+                "categoryId": 24,
+                "version": "v1.55.02",
+                "lastUpdate": 1797174140000,
+                "addonStatus": "Live",
+                "title": "Atlas",
+                "author": "arith",
+                "downloads": 4728827,
+                "downloadsMonthly": 502,
+                "favorites": 5328,
+                "gameVersions": ["2.5.6", "5.5.4", "1.15.9", "12.1.7"],
+                "addons": [{"path": "Atlas", "addOnVersion": "v1.55.02", "apiVersion": "120107"}]
+            },
+            {
+                "id": 3897,
+                "categoryId": 24,
+                "version": null,
+                "lastUpdate": 1264031816000,
+                "addonStatus": "Live",
+                "title": "FlightMap",
+                "author": "dhask",
+                "downloads": 157686,
+                "downloadsMonthly": null,
+                "favorites": null,
+                "gameVersions": null,
+                "addons": null
+            }
+        ]"#;
+
+        let items: Vec<models::WowiFileListItem> = serde_json::from_str(payload).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "Atlas");
+        assert!(sources::wowi_supports_flavor(&items[0].game_versions, "retail"));
+        assert!(sources::wowi_supports_flavor(&items[0].game_versions, "classic"));
+        assert!(sources::wowi_supports_flavor(&items[0].game_versions, "classic_era"));
+        assert!(!sources::wowi_supports_flavor(&items[0].game_versions, "forever"));
+
+        // Null fields deserialize cleanly to defaults instead of aborting the whole array
+        assert_eq!(items[1].title, "FlightMap");
+        assert!(items[1].game_versions.is_empty());
+        assert!(items[1].addons.is_empty());
+        assert_eq!(items[1].version, "");
+    }
+
+    #[test]
+    fn test_bang_prefix_archon_grouping_fingerprint_and_managed_separation() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_archon_{}", std::process::id()));
+        let addons_dir = tmp.join("Interface").join("AddOns");
+        for dir in ["!ArchonLogger", "ArchonTooltip", "ArchonTooltipDB_US", "TrackedAddon"] {
+            std::fs::create_dir_all(addons_dir.join(dir)).unwrap();
+        }
+
+        std::fs::write(
+            addons_dir.join("!ArchonLogger").join("!ArchonLogger.toc"),
+            "## Interface: 120100\n## Title: Archon Logger\n## Version: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir.join("ArchonTooltip").join("ArchonTooltip.toc"),
+            "## Interface: 120100\n## Title: Archon Tooltip\n## Version: 1.2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir
+                .join("ArchonTooltipDB_US")
+                .join("ArchonTooltipDB_US.toc"),
+            "## Interface: 120100\n## Title: Archon Tooltip DB US\n## Version: 1.2.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            addons_dir.join("TrackedAddon").join("TrackedAddon.toc"),
+            "## Interface: 120100\n## Title: Tracked Addon\n## Version: 2.0.0\n## X-Wago-ID: abc12345\n",
+        )
+        .unwrap();
+
+        let scanned = scanner::scan_addons_folder(tmp.to_str().unwrap(), Some("retail")).unwrap();
+        // `!ArchonLogger`, `ArchonTooltip`, `ArchonTooltipDB_US` must collapse into ONE `Archon` entry
+        assert_eq!(scanned.len(), 2);
+        let archon = scanned.iter().find(|s| s.title == "Archon").unwrap();
+        assert_eq!(archon.folders.len(), 3);
+        assert!(archon.folders.contains(&"!ArchonLogger".to_string()));
+        assert!(archon.folders.contains(&"ArchonTooltip".to_string()));
+        assert!(archon.folders.contains(&"ArchonTooltipDB_US".to_string()));
+        assert!(archon
+            .fingerprint
+            .as_deref()
+            .map(|fp| fp.starts_with("v1:"))
+            .unwrap_or(false));
+
+        // Fingerprint changes when `.toc` version changes
+        let fp1 = archon.fingerprint.clone().unwrap();
+        std::fs::write(
+            addons_dir.join("ArchonTooltip").join("ArchonTooltip.toc"),
+            "## Interface: 120100\n## Title: Archon Tooltip\n## Version: 1.3.0\n",
+        )
+        .unwrap();
+        let fp2 =
+            scanner::compute_addon_fingerprint(&addons_dir, &archon.folders, Some("retail"))
+                .unwrap();
+        assert_ne!(fp1, fp2);
+
+        // External/unmatched Archon must be `managed: false`; X-Wago-ID matched addon must be `managed: true`
+        let converted = scanner::convert_scanned_to_addons(scanned);
+        let archon_addon = converted.iter().find(|a| a.name == "Archon").unwrap();
+        assert_eq!(archon_addon.source, "local");
+        assert!(!archon_addon.managed);
+
+        let tracked_addon = converted.iter().find(|a| a.name == "Tracked Addon").unwrap();
+        assert_eq!(tracked_addon.source, "wago");
+        assert!(tracked_addon.managed);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_canonical_source_urls_and_github_full_version_history() {
+        assert_eq!(
+            sources::canonical_source_url("wago", "vuhdo").as_deref(),
+            Some("https://addons.wago.io/addons/vuhdo")
+        );
+        assert_eq!(
+            sources::canonical_source_url("github", "WeakAuras/WeakAuras2").as_deref(),
+            Some("https://github.com/WeakAuras/WeakAuras2")
+        );
+        assert_eq!(
+            sources::canonical_source_url("wowi", "3896").as_deref(),
+            Some("https://www.wowinterface.com/downloads/info3896.html")
+        );
+        assert_eq!(
+            sources::canonical_source_url("tukui", "elvui").as_deref(),
+            Some("https://www.tukui.org/download.php?ui=elvui")
+        );
+
+        // Full GitHub version history (skips drafts, preserves multiple releases + stability + dates)
+        let gh_releases = vec![
+            serde_json::json!({
+                "tag_name": "v3.0.0-draft",
+                "draft": true,
+                "prerelease": false,
+                "published_at": "2026-12-21T00:00:00Z",
+                "zipball_url": "https://api.github.com/zip/draft",
+                "assets": []
+            }),
+            serde_json::json!({
+                "tag_name": "v2.2.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "published_at": "2026-12-20T15:30:00Z",
+                "body": "Beta fixes",
+                "zipball_url": "https://api.github.com/zip/beta",
+                "assets": [
+                    { "name": "Addon-v2.2.0-retail.zip", "browser_download_url": "https://dl/v2.2.0-retail.zip" },
+                    { "name": "Addon-v2.2.0-forever.zip", "browser_download_url": "https://dl/v2.2.0-forever.zip" }
+                ]
+            }),
+            serde_json::json!({
+                "tag_name": "v2.1.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-10T10:00:00Z",
+                "body": "Stable release",
+                "zipball_url": "https://api.github.com/zip/210",
+                "assets": [
+                    { "name": "Addon-v2.1.0.zip", "browser_download_url": "https://dl/v2.1.0.zip" }
+                ]
+            }),
+        ];
+
+        let versions = sources::build_github_versions_from_releases(&gh_releases, "retail");
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "v2.2.0-beta.1");
+        assert_eq!(versions[0].stability.as_deref(), Some("Beta"));
+        assert_eq!(versions[0].download_url, "https://dl/v2.2.0-retail.zip");
+        assert_eq!(versions[0].release_date.as_deref(), Some("2026-12-20"));
+        assert_eq!(versions[1].version, "v2.1.0");
+        assert_eq!(versions[1].stability.as_deref(), Some("Release"));
+        assert_eq!(versions[1].download_url, "https://dl/v2.1.0.zip");
     }
 }

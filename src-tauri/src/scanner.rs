@@ -64,16 +64,177 @@ pub fn scan_addons_folder(wow_path: &str, game_flavor: Option<&str>) -> Result<V
         }
     }
 
-    let grouped = group_submodules(raw_list);
+    let mut grouped = group_submodules(raw_list);
+    for item in &mut grouped {
+        item.fingerprint = compute_addon_fingerprint(&addons_dir, &item.folders, game_flavor);
+    }
     Ok(grouped)
+}
+
+/// Strips leading `!` and `_` load-order prefixes (e.g. `!ArchonLogger` -> `ArchonLogger`).
+pub fn normalize_folder_prefix(name: &str) -> &str {
+    name.trim_start_matches(|c: char| c == '!' || c == '_')
+}
+
+fn interface_matches_flavor(num: u32, norm_flavor: &str) -> bool {
+    match norm_flavor {
+        "forever" => (16000..17000).contains(&num),
+        "classic_era" => (11300..12000).contains(&num),
+        "classic" => (20000..60000).contains(&num),
+        _ => num >= 100000,
+    }
+}
+
+/// Filters and orders `.toc` `## Interface:` versions for the active `game_flavor`.
+/// When at least one interface matches the active flavor, unrelated flavor numbers
+/// (such as `16001` on Retail) are excluded and the matching entries are sorted ascending
+/// so the highest matching patch is at the end.
+pub fn filter_and_prioritize_interfaces(
+    versions: &[String],
+    game_flavor: Option<&str>,
+) -> Vec<String> {
+    if versions.is_empty() {
+        return Vec::new();
+    }
+    let norm_flavor = crate::config::normalize_flavor_id(game_flavor);
+
+    let mut matched: Vec<(u32, String)> = Vec::new();
+    let mut all_parsed: Vec<(u32, String)> = Vec::new();
+
+    for raw in versions {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let num = trimmed.parse::<u32>().unwrap_or(0);
+        if !all_parsed.iter().any(|(_, s)| s == trimmed) {
+            all_parsed.push((num, trimmed.to_string()));
+        }
+        if num > 0 && interface_matches_flavor(num, norm_flavor) {
+            if !matched.iter().any(|(_, s)| s == trimmed) {
+                matched.push((num, trimmed.to_string()));
+            }
+        }
+    }
+
+    let mut chosen = if !matched.is_empty() {
+        matched
+    } else {
+        all_parsed
+    };
+    chosen.sort_by_key(|(num, _)| *num);
+    chosen.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Computes a deterministic CurseForge-style local installation fingerprint (`v1:<hex>`)
+/// from the addon's installed folder names, `.toc` metadata, and directory file layout.
+pub fn compute_addon_fingerprint(
+    addons_dir: &Path,
+    folders: &[String],
+    game_flavor: Option<&str>,
+) -> Option<String> {
+    if folders.is_empty() || !addons_dir.exists() {
+        return None;
+    }
+
+    let mut sorted_folders: Vec<&str> = folders.iter().map(|s| s.as_str()).collect();
+    sorted_folders.sort_by_key(|s| s.to_lowercase());
+    sorted_folders.dedup();
+
+    // FNV-1a 64-bit hash
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+
+    let mut any_exists = false;
+    for folder in sorted_folders {
+        let dir = addons_dir.join(folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        any_exists = true;
+        feed(&mut hash, b"DIR:");
+        feed(&mut hash, folder.to_lowercase().as_bytes());
+        feed(&mut hash, b"\n");
+
+        if let Some(toc_path) = select_toc_file(&dir, folder, game_flavor) {
+            if let Ok(bytes) = fs::read(&toc_path) {
+                let parsed = parse_toc_content(folder, &bytes);
+                feed(&mut hash, b"TOC:");
+                feed(&mut hash, parsed.title.as_bytes());
+                feed(&mut hash, b"|");
+                feed(&mut hash, parsed.version.as_bytes());
+                feed(&mut hash, b"|");
+                for iv in &parsed.interface_versions {
+                    feed(&mut hash, iv.as_bytes());
+                    feed(&mut hash, b",");
+                }
+                if let Some(w) = &parsed.wago_id {
+                    feed(&mut hash, b"|wago:");
+                    feed(&mut hash, w.as_bytes());
+                }
+                if let Some(c) = &parsed.curse_id {
+                    feed(&mut hash, b"|curse:");
+                    feed(&mut hash, c.as_bytes());
+                }
+                if let Some(wi) = &parsed.wowi_id {
+                    feed(&mut hash, b"|wowi:");
+                    feed(&mut hash, wi.as_bytes());
+                }
+                feed(&mut hash, b"\n");
+            }
+        }
+
+        // Include top-level file names & sizes for fast change detection
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut file_sigs: Vec<(String, u64)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let meta = e.metadata().ok()?;
+                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    Some((name, meta.len()))
+                })
+                .collect();
+            file_sigs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (fname, fsize) in file_sigs {
+                feed(&mut hash, fname.as_bytes());
+                feed(&mut hash, b":");
+                feed(&mut hash, &fsize.to_le_bytes());
+                feed(&mut hash, b";");
+            }
+        }
+    }
+
+    if !any_exists {
+        return None;
+    }
+
+    Some(format!("v1:{:016x}", hash))
 }
 
 pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
     let mut info_map: HashMap<String, RawTocInfo> = HashMap::new();
     let mut lower_to_actual: HashMap<String, String> = HashMap::new();
+    let mut norm_lower_to_actual: HashMap<String, String> = HashMap::new();
     for item in &raw_list {
         info_map.insert(item.folder_name.clone(), item.clone());
         lower_to_actual.insert(item.folder_name.to_lowercase(), item.folder_name.clone());
+        let norm = normalize_folder_prefix(&item.folder_name).to_lowercase();
+        // Prefer folders without leading `!`/`_` as the canonical root for a normalized key
+        norm_lower_to_actual
+            .entry(norm)
+            .and_modify(|existing| {
+                if existing.starts_with('!') || existing.starts_with('_') {
+                    if !item.folder_name.starts_with('!') && !item.folder_name.starts_with('_') {
+                        *existing = item.folder_name.clone();
+                    }
+                }
+            })
+            .or_insert_with(|| item.folder_name.clone());
     }
 
     let all_folders: Vec<String> = raw_list.iter().map(|r| r.folder_name.clone()).collect();
@@ -84,7 +245,11 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
     for item in &raw_list {
         if let Some(parent_raw) = &item.x_part_of {
             let parent_key = parent_raw.trim().to_lowercase();
-            if let Some(actual_parent) = lower_to_actual.get(&parent_key) {
+            let parent_norm_key = normalize_folder_prefix(parent_raw.trim()).to_lowercase();
+            if let Some(actual_parent) = lower_to_actual
+                .get(&parent_key)
+                .or_else(|| norm_lower_to_actual.get(&parent_norm_key))
+            {
                 if actual_parent != &item.folder_name {
                     let entry = root_to_folders
                         .entry(actual_parent.clone())
@@ -99,7 +264,7 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         }
     }
 
-    // 2. Well-known multi-folder suites
+    // 2. Well-known multi-folder suites (prefix-normalized to handle leading `!` / `_`)
     let suites: &[(&str, &[&str], &str)] = &[
         ("DBM-Core", &["DBM-", "DBM_"], "DBM"),
         ("BigWigs", &["BigWigs_"], "BigWigs"),
@@ -109,6 +274,7 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         ("ElvUI", &["ElvUI_"], "ElvUI"),
         ("Details", &["Details_"], "Details"),
         ("WeakAuras", &["WeakAuras"], "WeakAuras"),
+        ("ArchonTooltip", &["Archon"], "Archon"),
     ];
 
     for (preferred_root, prefixes, exact) in suites {
@@ -119,19 +285,32 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
                 if *preferred_root == "WeakAuras" && f.eq_ignore_ascii_case("WeakAurasCompanion") {
                     return false;
                 }
-                let matches = *f == *exact
-                    || *f == *preferred_root
-                    || prefixes.iter().any(|p| f.starts_with(p));
+                let norm_f = normalize_folder_prefix(f);
+                let matches = norm_f.eq_ignore_ascii_case(exact)
+                    || norm_f.eq_ignore_ascii_case(preferred_root)
+                    || prefixes.iter().any(|p| {
+                        norm_f
+                            .to_lowercase()
+                            .starts_with(&p.to_lowercase())
+                    });
                 matches && !assigned.contains(*f)
             })
             .cloned()
             .collect();
 
         if !suite_folders.is_empty() {
-            let root = if suite_folders.iter().any(|f| f == preferred_root) {
-                (*preferred_root).to_string()
+            let root = if let Some(found) = suite_folders
+                .iter()
+                .find(|f| f.eq_ignore_ascii_case(preferred_root))
+            {
+                found.clone()
             } else if root_to_folders.contains_key(*preferred_root) {
                 (*preferred_root).to_string()
+            } else if let Some(non_bang) = suite_folders
+                .iter()
+                .find(|f| !f.starts_with('!') && !f.starts_with('_'))
+            {
+                non_bang.clone()
             } else {
                 suite_folders[0].clone()
             };
@@ -153,7 +332,7 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         .filter(|f| !assigned.contains(*f))
         .cloned()
         .collect();
-    remaining.sort_by_key(|f| f.len());
+    remaining.sort_by_key(|f| (f.starts_with('!') || f.starts_with('_'), f.len()));
 
     let standard_suffixes = [
         "_Options",
@@ -169,6 +348,13 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         "_Archive",
         "_Backup",
         "_Debug",
+        "DB_US",
+        "DB_EU",
+        "DB_KR",
+        "DB_TW",
+        "DB_CN",
+        "_DB",
+        "Logger",
     ];
 
     for folder in &remaining {
@@ -176,15 +362,23 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
             continue;
         }
 
+        let norm_folder = normalize_folder_prefix(folder);
+        let norm_folder_low = norm_folder.to_lowercase();
         let mut parent_found: Option<String> = None;
 
         // 3a. Check declared Dependencies / RequiredDeps when folder also shares the parent prefix
         if let Some(info) = info_map.get(folder) {
             for dep in &info.dependencies {
-                if let Some(actual_dep) = lower_to_actual.get(&dep.to_lowercase()) {
+                let dep_norm = normalize_folder_prefix(dep).to_lowercase();
+                if let Some(actual_dep) = lower_to_actual
+                    .get(&dep.to_lowercase())
+                    .or_else(|| norm_lower_to_actual.get(&dep_norm))
+                {
+                    let actual_dep_norm = normalize_folder_prefix(actual_dep).to_lowercase();
                     if actual_dep != folder
-                        && (folder.starts_with(&format!("{}_", actual_dep))
-                            || folder.starts_with(&format!("{}-", actual_dep)))
+                        && (norm_folder_low.starts_with(&format!("{}_", actual_dep_norm))
+                            || norm_folder_low.starts_with(&format!("{}-", actual_dep_norm))
+                            || norm_folder_low.starts_with(&format!("{}db", actual_dep_norm)))
                     {
                         parent_found = Some(actual_dep.clone());
                         break;
@@ -193,12 +387,18 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
             }
         }
 
-        // 3b. Check standard submodule suffixes (e.g. Foo_Options -> Foo)
+        // 3b. Check standard submodule suffixes (e.g. Foo_Options -> Foo, !FooLogger -> Foo, FooDB_US -> Foo)
         if parent_found.is_none() {
             for suffix in &standard_suffixes {
-                if folder.ends_with(suffix) && folder.len() > suffix.len() {
-                    let base = &folder[..folder.len() - suffix.len()];
-                    if let Some(actual_base) = lower_to_actual.get(&base.to_lowercase()) {
+                if norm_folder_low.ends_with(&suffix.to_lowercase())
+                    && norm_folder.len() > suffix.len()
+                {
+                    let base = &norm_folder[..norm_folder.len() - suffix.len()];
+                    let base_low = base.to_lowercase();
+                    if let Some(actual_base) = lower_to_actual
+                        .get(&base_low)
+                        .or_else(|| norm_lower_to_actual.get(&base_low))
+                    {
                         if actual_base != folder {
                             parent_found = Some(actual_base.clone());
                             break;
@@ -244,6 +444,11 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
                 display_title = "Raider.IO".to_string();
             } else if root == "MythicDungeonTools" {
                 display_title = "Mythic Dungeon Tools (MDT)".to_string();
+            } else if normalize_folder_prefix(&root)
+                .to_lowercase()
+                .starts_with("archon")
+            {
+                display_title = "Archon".to_string();
             }
 
             result.push(ScannedAddon {
@@ -258,6 +463,7 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
                 wowi_id: root_info.wowi_id.clone(),
                 tukui_id: root_info.tukui_id.clone(),
                 interface_versions: root_info.interface_versions.clone(),
+                fingerprint: None,
             });
         }
     }
@@ -419,7 +625,10 @@ pub fn parse_addon_dir_for_flavor(
 ) -> Option<RawTocInfo> {
     let toc_path = select_toc_file(dir, folder_name, game_flavor)?;
     let raw_bytes = fs::read(&toc_path).ok()?;
-    Some(parse_toc_content(folder_name, &raw_bytes))
+    let mut info = parse_toc_content(folder_name, &raw_bytes);
+    info.interface_versions =
+        filter_and_prioritize_interfaces(&info.interface_versions, game_flavor);
+    Some(info)
 }
 
 /// Strips WoW UI escape sequences:
@@ -589,6 +798,8 @@ pub fn convert_scanned_to_addons_with_catalogue(
             Some(s.interface_versions)
         };
 
+        let is_managed = matched_source != "local";
+
         mapped_addons.push(Addon {
             id: matched_id,
             name: s.title,
@@ -608,6 +819,10 @@ pub fn convert_scanned_to_addons_with_catalogue(
             ignored: None,
             release_channel: None,
             interface_versions: iface,
+            managed: is_managed,
+            fingerprint: s.fingerprint,
+            hidden: false,
+            last_check_error: None,
         });
     }
 

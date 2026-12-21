@@ -36,6 +36,7 @@ pub struct InstalledZipResult {
     pub folders: Vec<String>,
     pub interface_versions: Vec<String>,
     pub toc_title: Option<String>,
+    pub fingerprint: Option<String>,
 }
 
 struct TempDirGuard {
@@ -114,6 +115,9 @@ pub async fn install_or_update_addon(
     // unresolved `@project-version@` in `.toc` never triggers false update loops.
     addon.installed_version = addon.latest_version.clone();
     addon.has_update = false;
+    addon.managed = true;
+    addon.fingerprint = result.fingerprint;
+    addon.last_check_error = None;
 
     Ok(())
 }
@@ -273,10 +277,15 @@ pub fn extract_and_install_zip_bytes(
         }
     }
 
+    let filtered_interfaces =
+        scanner::filter_and_prioritize_interfaces(&interface_versions, game_flavor);
+    let fingerprint = scanner::compute_addon_fingerprint(addons_dir, &placed, game_flavor);
+
     Ok(InstalledZipResult {
         folders: placed,
-        interface_versions,
+        interface_versions: filtered_interfaces,
         toc_title,
+        fingerprint,
     })
 }
 

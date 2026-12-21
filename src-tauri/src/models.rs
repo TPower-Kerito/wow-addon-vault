@@ -1,5 +1,14 @@
 use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -66,6 +75,14 @@ pub struct Addon {
     pub release_channel: Option<String>,
     #[serde(default)]
     pub interface_versions: Option<Vec<String>>,
+    #[serde(default)]
+    pub managed: bool,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub last_check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,9 +107,29 @@ pub struct AddonDetails {
     pub versions: Vec<AddonVersion>,
     pub download_url: Option<String>,
     pub website_url: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
     pub source: String,
     pub downloads: Option<String>,
     pub latest_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub addons: Vec<Addon>,
+    pub checked: usize,
+    pub updates_available: usize,
+    pub failed_count: usize,
+    pub skipped_unmanaged: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RematchSummary {
+    pub addons: Vec<Addon>,
+    pub total: usize,
+    pub rematched: usize,
+    pub thumbnails_backfilled: usize,
+    pub still_unmatched: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +165,8 @@ pub struct ScannedAddon {
     pub tukui_id: Option<String>,
     #[serde(default)]
     pub interface_versions: Vec<String>,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,27 +241,27 @@ pub struct WowiFileListItem {
     pub id: u64,
     #[serde(default)]
     pub category_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: String,
     #[serde(default)]
     pub last_update: Option<i64>,
     #[serde(default)]
     pub addon_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: String,
     #[serde(default)]
     pub file_info_uri: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub downloads: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub downloads_monthly: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub favorites: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub game_versions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub addons: Vec<WowiAddonEntry>,
 }
 
@@ -240,7 +279,7 @@ pub struct WowiFileDetails {
     pub id: u64,
     #[serde(default)]
     pub category_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub version: String,
     #[serde(default)]
     pub last_update: Option<i64>,
@@ -249,17 +288,19 @@ pub struct WowiFileDetails {
     #[serde(default)]
     pub download_uri: Option<String>,
     #[serde(default)]
+    pub file_info_uri: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: String,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub change_log: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub downloads: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub favorites: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub images: Vec<WowiImage>,
 }
