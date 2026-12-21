@@ -2211,8 +2211,72 @@ pub async fn browse_addons_combined(
                     combined.extend(gh_results);
                 }
             }
+        } else if src_filter == "github" {
+            // Paginate across the full GitHub addons.csv catalogue when browsing the GitHub tab
+            let mut compat_entries: Vec<&CatalogueEntry> = Vec::new();
+            let mut other_entries: Vec<&CatalogueEntry> = Vec::new();
+            for c in &catalogue {
+                if catalogue_entry_supports_flavor(c, active_flavor) {
+                    compat_entries.push(c);
+                } else {
+                    other_entries.push(c);
+                }
+            }
+
+            let popular_boost = |name: &str| -> u8 {
+                match name.to_lowercase().as_str() {
+                    "weakauras2" | "bigwigs" | "littlewigs" | "plater-nameplates"
+                    | "decursive" | "mythicdungeontools" | "raiderio-addon"
+                    | "details-damage-meter" | "dbm-retail" | "cell" | "baganator" => 0,
+                    _ => 1,
+                }
+            };
+
+            let sort_entries = |list: &mut Vec<&CatalogueEntry>| {
+                list.sort_by(|a, b| {
+                    popular_boost(&a.name)
+                        .cmp(&popular_boost(&b.name))
+                        .then_with(|| b.has_release_json.cmp(&a.has_release_json))
+                        .then_with(|| {
+                            b.description
+                                .as_deref()
+                                .map_or(false, |d| !d.trim().is_empty())
+                                .cmp(&a.description.as_deref().map_or(false, |d| !d.trim().is_empty()))
+                        })
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+            };
+
+            sort_entries(&mut compat_entries);
+            sort_entries(&mut other_entries);
+
+            let per_page = 24usize;
+            let skip = ((page.saturating_sub(1)) as usize) * per_page;
+            for c in compat_entries
+                .into_iter()
+                .chain(other_entries)
+                .skip(skip)
+                .take(per_page)
+            {
+                let compat = catalogue_entry_supports_flavor(c, active_flavor);
+                combined.push(WagoSearchResult {
+                    name: c.name.clone(),
+                    summary: c
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| format!("Open source addon on GitHub: {}", c.full_name)),
+                    slug: format!("github:{}", c.full_name),
+                    author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
+                    image_url: None,
+                    downloads: Some("GitHub".to_string()),
+                    updated_at: None,
+                    source: Some("github".to_string()),
+                    download_count: None,
+                    flavor_compatible: Some(compat),
+                });
+            }
         } else if page == 1 {
-            // Popular GitHub catalogue entries on default page 1
+            // Popular GitHub catalogue entries on default unified "All Sources" page 1
             let popular_names = [
                 "weakauras2",
                 "bigwigs",

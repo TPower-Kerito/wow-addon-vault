@@ -8,11 +8,12 @@ import type {
   AppUpdateInfo,
   FlavorInfo,
   GameFlavor,
+  RematchSummary,
   UpdateCheckResult,
 } from './types';
 import { Navbar } from './components/Navbar';
 import { AddonList } from './components/AddonList';
-import { BrowseView } from './components/BrowseView';
+import { BrowseView, INITIAL_BROWSE_STATE, type BrowseState } from './components/BrowseView';
 import { AddonDetailsView } from './components/AddonDetailsView';
 import { SettingsModal } from './components/SettingsModal';
 import { ScanImportModal } from './components/ScanImportModal';
@@ -36,6 +37,8 @@ export function App() {
   const flavorSwitchSeqRef = useRef(0);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatingAll, setUpdatingAll] = useState(false);
+  const [rematching, setRematching] = useState(false);
+  const [browseState, setBrowseState] = useState<BrowseState>(INITIAL_BROWSE_STATE);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [queuedIds, setQueuedIds] = useState<Set<string>>(new Set());
   const [failedIds, setFailedIds] = useState<Record<string, string>>({});
@@ -158,6 +161,13 @@ export function App() {
       if (seq !== flavorSwitchSeqRef.current) return;
       setDetectedFlavors(flavors);
       setAddons(flavorAddons);
+      setBrowseState((prev) => ({
+        ...prev,
+        page: 1,
+        items: [],
+        hasMore: true,
+        lastQueryKey: '',
+      }));
       setFailedIds({});
       showToast('Settings saved successfully!');
     } catch (err: any) {
@@ -202,6 +212,13 @@ export function App() {
       if (seq !== flavorSwitchSeqRef.current) return;
       setDetectedFlavors(flavors);
       setAddons(flavorAddons);
+      setBrowseState((prev) => ({
+        ...prev,
+        page: 1,
+        items: [],
+        hasMore: true,
+        lastQueryKey: '',
+      }));
       const flavorMeta = flavors.find((f) => f.id === flavor);
       showToast(
         flavorMeta?.detected
@@ -318,6 +335,17 @@ export function App() {
       const toUpdate = refreshed.filter(isAddonUpdatable);
       const count = toUpdate.length;
 
+      const summaryParts = [
+        `Checked ${checkResult.checked}`,
+        `${checkResult.updates_available} update${checkResult.updates_available === 1 ? '' : 's'} available`,
+      ];
+      if (checkResult.failed_count > 0) {
+        summaryParts.push(`${checkResult.failed_count} failed`);
+      }
+      if (checkResult.skipped_unmanaged > 0) {
+        summaryParts.push(`${checkResult.skipped_unmanaged} external skipped`);
+      }
+
       if (count > 0) {
         if (autoUpdateIfFound && effectiveSettings.wow_path && effectiveSettings.wow_path.trim()) {
           showToast(`Auto-Update: Queuing ${count} addon(s)... 🚀`);
@@ -326,19 +354,13 @@ export function App() {
             'Auto-Update'
           );
         } else {
-          const failNote =
-            checkResult.failed_count > 0 ? ` (${checkResult.failed_count} check failed)` : '';
-          showToast(`Found ${count} addon update${count > 1 ? 's' : ''}!${failNote}`);
+          showToast(summaryParts.join(' • '));
         }
       } else if (!isBackground) {
-        if (checkResult.failed_count > 0) {
-          showToast(
-            `Checked ${checkResult.checked} addons: 0 updates, ${checkResult.failed_count} failed to check.`,
-            'error'
-          );
-        } else {
-          showToast('All addons are up to date! 🛡️');
-        }
+        showToast(
+          summaryParts.join(' • '),
+          checkResult.failed_count > 0 ? 'error' : 'info'
+        );
       }
     } catch (err: any) {
       if (!isBackground) {
@@ -552,6 +574,50 @@ export function App() {
     }
   };
 
+  const handleRematchSources = async () => {
+    setRematching(true);
+    try {
+      const res = await invoke<RematchSummary>('rematch_addon_sources');
+      setAddons(res.addons);
+      const parts = [
+        `Re-matched ${res.rematched} addon(s)`,
+        `backfilled ${res.thumbnails_backfilled} thumbnail(s)`,
+      ];
+      if (res.still_unmatched > 0) {
+        parts.push(`${res.still_unmatched} external/unmatched`);
+      }
+      showToast(`${parts.join(' • ')} ✨`);
+    } catch (err: any) {
+      showToast(`Re-match failed: ${err}`, 'error');
+    } finally {
+      setRematching(false);
+    }
+  };
+
+  const handleAdoptAddon = async (addonId: string, managed: boolean) => {
+    try {
+      const updated = await invoke<Addon>('adopt_addon', { addonId, managed });
+      setAddons((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      showToast(
+        managed
+          ? `Adopted ${updated.name} into Managed addons.`
+          : `Moved ${updated.name} to External / Unmanaged.`
+      );
+    } catch (err: any) {
+      showToast(`Error updating managed state: ${err}`, 'error');
+    }
+  };
+
+  const handleToggleHidden = async (addonId: string, hidden: boolean) => {
+    try {
+      const updated = await invoke<Addon>('toggle_addon_hidden', { addonId, hidden });
+      setAddons((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
+      showToast(hidden ? `Hidden ${updated.name}.` : `Restored ${updated.name}.`);
+    } catch (err: any) {
+      showToast(`Error updating visibility: ${err}`, 'error');
+    }
+  };
+
   const handleOpenFolder = async () => {
     if (!settings.wow_path || !settings.wow_path.trim()) {
       setIsSettingsOpen(true);
@@ -564,6 +630,9 @@ export function App() {
     }
   };
 
+  const managedCount = addons.filter(
+    (a) => !a.hidden && a.managed !== false && a.source !== 'local'
+  ).length;
   const updateCount = addons.filter(isAddonUpdatable).length;
   const viewMode = (settings.details_view_mode as 'full' | 'drawer') || 'full';
   const gameFlavor: GameFlavor = (settings.game_flavor as GameFlavor) || 'retail';
@@ -596,14 +665,17 @@ export function App() {
           setActiveTab(tab);
         }}
         settings={settings}
-        totalInstalled={addons.length}
+        totalInstalled={managedCount}
         updateCount={updateCount}
         checkingUpdates={checkingUpdates}
         updatingAll={updatingAll}
         scanningDisk={scanningDisk}
+        rematching={rematching}
+        hasAnyAddons={addons.length > 0}
         onCheckUpdates={handleCheckUpdates}
         onUpdateAll={handleUpdateAll}
         onScanDisk={handleScanDisk}
+        onRematchSources={handleRematchSources}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenFolder={handleOpenFolder}
         onOpenSharePack={() => setIsSharePackOpen(true)}
@@ -691,12 +763,20 @@ export function App() {
         {selectedDetails && viewMode === 'full' ? (
           <AddonDetailsView
             details={selectedDetails}
-            installedAddon={addons.find((a) => a.id === selectedDetails.id || a.wago_slug === selectedDetails.id.replace('wago:', ''))}
+            installedAddon={addons.find(
+              (a) =>
+                a.id === selectedDetails.id ||
+                (a.wago_slug && a.wago_slug === selectedDetails.id.replace(/^wago:/, ''))
+            )}
             viewMode="full"
             gameFlavor={gameFlavor}
             onClose={() => setSelectedDetails(null)}
             onInstallVersion={handleInstallVersion}
+            onUpdateAddonNow={handleInstallOrUpdate}
+            onDeleteAddon={handleDelete}
+            onRequestConfirm={(opts) => setConfirmState(opts)}
             installing={installingId === selectedDetails.id}
+            showToast={showToast}
           />
         ) : (
           <>
@@ -717,6 +797,8 @@ export function App() {
                     prev.map((a) => (a.id === updated.id ? updated : a))
                   );
                 }}
+                onAdoptAddon={handleAdoptAddon}
+                onToggleHidden={handleToggleHidden}
                 onUpdateAll={handleUpdateAll}
                 updatingAll={updatingAll}
                 autoUpdateEnabled={Boolean(settings.auto_update_addons)}
@@ -727,10 +809,13 @@ export function App() {
             ) : (
               <BrowseView
                 installedAddons={addons}
+                browseState={browseState}
+                onBrowseStateChange={setBrowseState}
                 onSelectAddon={handleSelectAddon}
                 onQuickInstall={handleQuickInstall}
                 onAddGithub={handleAddGithub}
                 installingId={installingId}
+                showToast={showToast}
               />
             )}
           </>
@@ -740,12 +825,20 @@ export function App() {
         {selectedDetails && viewMode === 'drawer' && (
           <AddonDetailsView
             details={selectedDetails}
-            installedAddon={addons.find((a) => a.id === selectedDetails.id || a.wago_slug === selectedDetails.id.replace('wago:', ''))}
+            installedAddon={addons.find(
+              (a) =>
+                a.id === selectedDetails.id ||
+                (a.wago_slug && a.wago_slug === selectedDetails.id.replace(/^wago:/, ''))
+            )}
             viewMode="drawer"
             gameFlavor={gameFlavor}
             onClose={() => setSelectedDetails(null)}
             onInstallVersion={handleInstallVersion}
+            onUpdateAddonNow={handleInstallOrUpdate}
+            onDeleteAddon={handleDelete}
+            onRequestConfirm={(opts) => setConfirmState(opts)}
             installing={installingId === selectedDetails.id}
+            showToast={showToast}
           />
         )}
       </main>

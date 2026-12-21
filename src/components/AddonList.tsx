@@ -22,6 +22,11 @@ import {
   ChevronRight,
   Clock,
   AlertCircle,
+  EyeOff,
+  Eye,
+  ShieldCheck,
+  AlertTriangle,
+  Link2,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
 import { AddonContextMenu } from './AddonContextMenu';
@@ -43,6 +48,8 @@ interface Props {
   onOpenAddModal: () => void;
   onSelectAddon?: (addonId: string) => void;
   onUpdateAddon?: (updated: Addon) => void;
+  onAdoptAddon?: (addonId: string, managed: boolean) => void;
+  onToggleHidden?: (addonId: string, hidden: boolean) => void;
   onUpdateAll?: () => void;
   updatingAll?: boolean;
   autoUpdateEnabled?: boolean;
@@ -69,6 +76,8 @@ export const AddonList: React.FC<Props> = ({
   onOpenAddModal,
   onSelectAddon,
   onUpdateAddon,
+  onAdoptAddon,
+  onToggleHidden,
   onUpdateAll,
   updatingAll = false,
   autoUpdateEnabled = false,
@@ -78,7 +87,7 @@ export const AddonList: React.FC<Props> = ({
 }) => {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<
-    'all' | 'updates' | 'github' | 'wago' | 'wowi' | 'tukui' | 'local' | 'ignored'
+    'all' | 'updates' | 'github' | 'wago' | 'wowi' | 'tukui' | 'ignored' | 'external' | 'hidden'
   >('all');
 
   // View Mode with localStorage persistence
@@ -127,15 +136,34 @@ export const AddonList: React.FC<Props> = ({
     }));
   };
 
+  const isExternalAddon = (addon: Addon) => addon.managed === false || addon.source === 'local';
+
   const isAddonUpdatable = (addon: Addon) => {
-    if (addon.ignored) return false;
+    if (addon.ignored || addon.hidden || isExternalAddon(addon)) return false;
     if (!addon.latest_version || addon.latest_version === '-' || addon.latest_version === 'none') return false;
     return Boolean(addon.has_update);
   };
 
+  const managedVisible = useMemo(
+    () => addons.filter((a) => !a.hidden && !isExternalAddon(a)),
+    [addons]
+  );
+  const externalVisible = useMemo(
+    () => addons.filter((a) => !a.hidden && isExternalAddon(a)),
+    [addons]
+  );
+  const hiddenAddons = useMemo(() => addons.filter((a) => Boolean(a.hidden)), [addons]);
+
   // Filter & Search
   const filtered = useMemo(() => {
-    return addons.filter((addon) => {
+    const baseList =
+      filter === 'external'
+        ? externalVisible
+        : filter === 'hidden'
+        ? hiddenAddons
+        : managedVisible;
+
+    return baseList.filter((addon) => {
       const matchSearch =
         addon.name.toLowerCase().includes(search.toLowerCase()) ||
         addon.author.toLowerCase().includes(search.toLowerCase()) ||
@@ -148,12 +176,11 @@ export const AddonList: React.FC<Props> = ({
       if (filter === 'wago') return addon.source === 'wago';
       if (filter === 'wowi') return addon.source === 'wowi';
       if (filter === 'tukui') return addon.source === 'tukui';
-      if (filter === 'local') return addon.source === 'local';
       if (filter === 'ignored') return Boolean(addon.ignored);
 
       return true;
     });
-  }, [addons, search, filter]);
+  }, [managedVisible, externalVisible, hiddenAddons, search, filter]);
 
   // Sort filtered list: CurseForge style (Updatable addons ALWAYS at the very top)
   const sorted = useMemo(() => {
@@ -182,13 +209,14 @@ export const AddonList: React.FC<Props> = ({
     });
   }, [filtered, sortField, sortOrder]);
 
-  const updateCount = addons.filter(isAddonUpdatable).length;
-  const githubCount = addons.filter((a) => a.source === 'github').length;
-  const wagoCount = addons.filter((a) => a.source === 'wago').length;
-  const wowiCount = addons.filter((a) => a.source === 'wowi').length;
-  const tukuiCount = addons.filter((a) => a.source === 'tukui').length;
-  const localCount = addons.filter((a) => a.source === 'local').length;
-  const ignoredCount = addons.filter((a) => a.ignored).length;
+  const updateCount = managedVisible.filter(isAddonUpdatable).length;
+  const githubCount = managedVisible.filter((a) => a.source === 'github').length;
+  const wagoCount = managedVisible.filter((a) => a.source === 'wago').length;
+  const wowiCount = managedVisible.filter((a) => a.source === 'wowi').length;
+  const tukuiCount = managedVisible.filter((a) => a.source === 'tukui').length;
+  const ignoredCount = managedVisible.filter((a) => a.ignored).length;
+  const externalCount = externalVisible.length;
+  const hiddenCount = hiddenAddons.length;
 
   const renderSourceBadge = (source: string) => {
     switch (source) {
@@ -257,6 +285,16 @@ export const AddonList: React.FC<Props> = ({
     });
   };
 
+  // Format numeric WoW TOC interface (e.g. 120100 -> "12.1.0", 16001 -> "1.60.1")
+  const formatTocPatch = (raw: string): string => {
+    const n = parseInt(raw, 10);
+    if (Number.isNaN(n) || n < 10000) return raw;
+    const major = Math.floor(n / 10000);
+    const minor = Math.floor((n % 10000) / 100);
+    const patch = n % 100;
+    return `${major}.${minor}.${patch}`;
+  };
+
   // Helper for rendering `.toc` Interface Compatibility Badge
   const renderInterfaceBadge = (addon: Addon) => {
     const ifaces = addon.interface_versions;
@@ -265,24 +303,40 @@ export const AddonList: React.FC<Props> = ({
     const isCompatible = ifaces.some((iv) => {
       const n = parseInt(iv, 10);
       if (Number.isNaN(n)) return false;
-      if (gameFlavor === 'retail') return n >= 110000 && n < 130000;
+      if (gameFlavor === 'retail') return n >= 100000 && n < 140000;
       if (gameFlavor === 'forever') return n >= 16000 && n < 17000;
-      if (gameFlavor === 'classic_era') return n >= 11500 && n < 11600;
-      if (gameFlavor === 'classic') return (n >= 40400 && n < 40500) || (n >= 50500 && n < 50600);
+      if (gameFlavor === 'classic_era') return n >= 11300 && n < 12000;
+      if (gameFlavor === 'classic') return n >= 20000 && n < 60000;
       return false;
     });
 
     const primary = ifaces[ifaces.length - 1];
+    const readable = formatTocPatch(primary);
     return (
       <span
-        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
           isCompatible
             ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
             : 'bg-amber-500/10 text-amber-400 border-amber-500/25'
         }`}
-        title={`TOC Interface: ${ifaces.join(', ')} (${isCompatible ? 'Compatible' : 'Check flavor compatibility'})`}
+        title={`Patch ${readable} (TOC ${ifaces.join(', ')}) — ${
+          isCompatible ? 'Compatible with active flavor' : 'Check flavor compatibility'
+        }`}
       >
-        TOC {primary}
+        {readable}
+      </span>
+    );
+  };
+
+  const renderCheckErrorBadge = (addon: Addon) => {
+    if (!addon.last_check_error) return null;
+    return (
+      <span
+        className="text-[9px] font-semibold px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-300 border-rose-500/35 flex items-center gap-1 shrink-0"
+        title={`Update check failed: ${addon.last_check_error}`}
+      >
+        <AlertTriangle size={10} />
+        Check Error
       </span>
     );
   };
@@ -405,18 +459,85 @@ export const AddonList: React.FC<Props> = ({
       );
     }
 
-    if (addon.source === 'local') {
+    if (addon.hidden) {
+      return (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleHidden && onToggleHidden(addon.id, false);
+          }}
+          className={`bg-[#1d222f] hover:bg-amber-500/15 hover:text-amber-300 text-slate-300 rounded-xl font-medium border border-[#2b3347] transition-colors flex items-center justify-center gap-1.5 ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+          title="Restore this addon to your list"
+        >
+          <Eye size={12} />
+          <span>Unhide</span>
+        </button>
+      );
+    }
+
+    if (isExternalAddon(addon)) {
+      return (
+        <div className="flex items-center gap-1.5">
+          {addon.source !== 'local' && onAdoptAddon ? (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onAdoptAddon(addon.id, true);
+              }}
+              className={`bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 rounded-xl font-semibold border border-emerald-500/35 transition-colors flex items-center justify-center gap-1 ${
+                compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+              }`}
+              title="Adopt into Managed addons"
+            >
+              <ShieldCheck size={12} />
+              <span>Adopt</span>
+            </button>
+          ) : (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setAddonToLink(addon);
+              }}
+              className={`bg-[#1d222f] hover:bg-cyan-500/15 hover:text-cyan-300 text-cyan-200 rounded-xl font-medium border border-cyan-500/30 transition-colors flex items-center justify-center gap-1 ${
+                compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+              }`}
+              title="Link & Adopt this external addon to GitHub, Wago, WoWInterface, or Tukui"
+            >
+              <Link2 size={12} />
+              <span>Adopt / Link</span>
+            </button>
+          )}
+          {onToggleHidden && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleHidden(addon.id, true);
+              }}
+              className="p-1.5 rounded-xl bg-[#1d222f] hover:bg-slate-700 text-slate-400 hover:text-white border border-[#2b3347] transition-colors"
+              title="Hide this external folder"
+            >
+              <EyeOff size={12} />
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    if (addon.last_check_error) {
       return (
         <button
           onClick={(e) => {
             e.stopPropagation();
             setAddonToLink(addon);
           }}
-          className={`bg-[#1d222f] hover:bg-cyan-500/15 hover:text-cyan-300 text-slate-400 rounded-xl font-medium border border-[#2b3347] hover:border-cyan-500/40 transition-colors flex items-center justify-center gap-1.5 ${
+          title={`Update check failed: ${addon.last_check_error} — Click to repair/link source`}
+          className={`bg-rose-500/15 hover:bg-cyan-500/20 text-rose-300 hover:text-cyan-200 border border-rose-500/40 hover:border-cyan-500/40 rounded-xl font-semibold flex items-center justify-center gap-1.5 transition-colors ${
             compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
           }`}
-          title="Link this local addon to GitHub, Wago, WoWInterface, or Tukui"
         >
+          <Link2 size={12} />
           <span>Link Source</span>
         </button>
       );
@@ -466,7 +587,7 @@ export const AddonList: React.FC<Props> = ({
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            All ({addons.length})
+            Managed ({managedVisible.length})
           </button>
 
           <button
@@ -528,19 +649,6 @@ export const AddonList: React.FC<Props> = ({
             </button>
           )}
 
-          {localCount > 0 && (
-            <button
-              onClick={() => setFilter('local')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
-                filter === 'local'
-                  ? 'bg-slate-700 text-slate-200 border border-slate-600'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Local ({localCount})
-            </button>
-          )}
-
           {ignoredCount > 0 && (
             <button
               onClick={() => setFilter('ignored')}
@@ -551,6 +659,34 @@ export const AddonList: React.FC<Props> = ({
               }`}
             >
               Ignored ({ignoredCount})
+            </button>
+          )}
+
+          {externalCount > 0 && (
+            <button
+              onClick={() => setFilter('external')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'external'
+                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="External / Unmanaged folders not auto-updated"
+            >
+              External ({externalCount})
+            </button>
+          )}
+
+          {hiddenCount > 0 && (
+            <button
+              onClick={() => setFilter('hidden')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'hidden'
+                  ? 'bg-slate-700 text-slate-200 border border-slate-600'
+                  : 'text-slate-500 hover:text-slate-300'
+              }`}
+              title="Hidden addons"
+            >
+              Hidden ({hiddenCount})
             </button>
           )}
         </div>
@@ -832,11 +968,12 @@ export const AddonList: React.FC<Props> = ({
                             <div className="flex items-center gap-3">
                               {renderAvatar(addon, 'w-8 h-8 text-[11px]')}
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <p className="font-bold text-white group-hover:text-amber-400 transition-colors truncate">
                                     {addon.name}
                                   </p>
                                   {renderInterfaceBadge(addon)}
+                                  {renderCheckErrorBadge(addon)}
                                 </div>
                                 <p className="text-[10px] text-slate-500 truncate font-mono">
                                   {addon.folders[0] || addon.id.replace('local:', '')}
@@ -931,6 +1068,7 @@ export const AddonList: React.FC<Props> = ({
 
                           <span className="text-[11px] text-slate-400">by {addon.author}</span>
                           {renderInterfaceBadge(addon)}
+                          {renderCheckErrorBadge(addon)}
                         </div>
 
                         {addon.summary && (
@@ -1182,6 +1320,8 @@ export const AddonList: React.FC<Props> = ({
           onOpenLinkSource={(addon) => {
             setAddonToLink(addon);
           }}
+          onAdoptAddon={onAdoptAddon}
+          onToggleHidden={onToggleHidden}
           onRequestConfirm={onRequestConfirm}
           showToast={showToast}
         />

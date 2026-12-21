@@ -12,6 +12,7 @@ import {
   ChevronDown,
   Check,
   Share2,
+  Wand2,
 } from 'lucide-react';
 
 interface Props {
@@ -23,9 +24,12 @@ interface Props {
   checkingUpdates: boolean;
   updatingAll: boolean;
   scanningDisk: boolean;
+  rematching: boolean;
+  hasAnyAddons: boolean;
   onCheckUpdates: () => void;
   onUpdateAll: () => void;
   onScanDisk: () => void;
+  onRematchSources: () => void;
   onOpenSettings: () => void;
   onOpenFolder: () => void;
   onOpenSharePack: () => void;
@@ -49,9 +53,12 @@ export const Navbar: React.FC<Props> = ({
   checkingUpdates,
   updatingAll,
   scanningDisk,
+  rematching,
+  hasAnyAddons,
   onCheckUpdates,
   onUpdateAll,
   onScanDisk,
+  onRematchSources,
   onOpenSettings,
   onOpenFolder,
   onOpenSharePack,
@@ -227,10 +234,21 @@ export const Navbar: React.FC<Props> = ({
             onClick={onScanDisk}
             disabled={scanningDisk || !hasWowPath}
             className="bg-[#1a1e29] hover:bg-[#222736] text-slate-200 border border-[#2e354a] px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all disabled:opacity-50"
-            title="Scan existing addons already installed from CurseForge"
+            title="Scan existing addons in your WoW AddOns folder"
           >
             <Scan size={14} className={scanningDisk ? 'animate-spin text-cyan-400' : 'text-cyan-400'} />
             {scanningDisk ? 'Scanning...' : 'Scan PC Addons'}
+          </button>
+
+          {/* Re-match Sources & Backfill Thumbnails */}
+          <button
+            onClick={onRematchSources}
+            disabled={rematching || !hasAnyAddons}
+            className="bg-[#1a1e29] hover:bg-[#222736] text-cyan-200 border border-cyan-500/30 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all disabled:opacity-50"
+            title="Re-read local .toc metadata, repair broken legacy slugs, and backfill missing thumbnails"
+          >
+            <Wand2 size={14} className={rematching ? 'animate-spin text-cyan-400' : 'text-cyan-400'} />
+            {rematching ? 'Re-matching...' : 'Re-match Sources'}
           </button>
 
           {/* Share & Sync Addon Pack */}

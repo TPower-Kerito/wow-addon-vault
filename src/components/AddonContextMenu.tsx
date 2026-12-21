@@ -14,6 +14,8 @@ import {
   ChevronRight,
   Check,
   Link2,
+  EyeOff,
+  ShieldCheck,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -27,6 +29,8 @@ interface Props {
   onDelete: (addonId: string) => void;
   onUpdateAddon: (updated: Addon) => void;
   onOpenLinkSource: (addon: Addon) => void;
+  onAdoptAddon?: (addonId: string, managed: boolean) => void;
+  onToggleHidden?: (addonId: string, hidden: boolean) => void;
   onRequestConfirm: (opts: {
     title: string;
     message: string;
@@ -47,6 +51,8 @@ export const AddonContextMenu: React.FC<Props> = ({
   onDelete,
   onUpdateAddon,
   onOpenLinkSource,
+  onAdoptAddon,
+  onToggleHidden,
   onRequestConfirm,
   showToast,
 }) => {
@@ -226,6 +232,33 @@ export const AddonContextMenu: React.FC<Props> = ({
           {addon.source || 'unlinked'}
         </span>
       </button>
+
+      {/* Adopt / Unmanage & Hide / Unhide */}
+      {onAdoptAddon && addon.source !== 'local' && (
+        <button
+          onClick={() => {
+            onAdoptAddon(addon.id, addon.managed === false);
+            onClose();
+          }}
+          className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-300 text-left transition-colors"
+        >
+          <ShieldCheck size={14} className="text-emerald-400" />
+          <span>{addon.managed === false ? 'Adopt into Managed' : 'Move to External'}</span>
+        </button>
+      )}
+
+      {onToggleHidden && (
+        <button
+          onClick={() => {
+            onToggleHidden(addon.id, !addon.hidden);
+            onClose();
+          }}
+          className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-700/60 text-slate-300 hover:text-white text-left transition-colors"
+        >
+          <EyeOff size={14} className="text-slate-400" />
+          <span>{addon.hidden ? 'Unhide Addon' : 'Hide Addon'}</span>
+        </button>
+      )}
 
       <div className="my-1 border-t border-[#242b3d]" />
 
