@@ -1,90 +1,287 @@
-use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+use chrono::Utc;
+use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH};
+use reqwest::StatusCode;
 use serde_json::Value;
-use crate::models::{Addon, AddonDetails, AddonVersion, CatalogueEntry, TukuiAddon, WagoSearchResult};
+use url::Url;
+
+use crate::models::{
+    Addon, AddonDetails, AddonVersion, CatalogueEntry, GitHubEtagEntry, TukuiAddon,
+    WagoSearchResult,
+};
+use crate::state::AppState;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-pub async fn fetch_github_release(
-    repo: &str,
-    token: Option<&str>,
-    game_flavor: Option<&str>,
-) -> Result<(String, String, String, String, String), String> {
-    let clean_repo = repo
-        .trim()
-        .trim_start_matches("https://github.com/")
-        .trim_end_matches('/')
-        .trim_end_matches(".git");
+#[derive(Debug, Clone)]
+pub struct GitHubReleaseResult {
+    pub repo: String,
+    pub name: String,
+    pub author: String,
+    pub summary: String,
+    pub version: String,
+    pub download_url: String,
+    pub release_date: Option<String>,
+    pub changelog: Option<String>,
+    pub stability: String,
+}
 
-    if !clean_repo.contains('/') {
-        return Err("Invalid GitHub repo format. Use 'owner/repo'".to_string());
+#[derive(Debug, Clone)]
+pub struct GitHubUpdateResult {
+    pub version: String,
+    pub download_url: String,
+    pub release_date: Option<String>,
+}
+
+/// Parses a GitHub repository specifier (`owner/repo`, `https://github.com/owner/repo/releases`, etc.)
+/// into a canonical `"owner/repo"` string using the `url` crate.
+pub fn parse_github_repo(input: &str) -> Result<String, String> {
+    let trimmed = input.trim().trim_start_matches("github:").trim();
+    if trimmed.is_empty() {
+        return Err("GitHub repository cannot be empty. Use 'owner/repo' or a GitHub URL.".to_string());
     }
 
-    let client = reqwest::Client::new();
+    // If it looks like a URL or starts with github.com / www.github.com
+    let candidate_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Some(trimmed.to_string())
+    } else if trimmed.to_lowercase().starts_with("github.com/")
+        || trimmed.to_lowercase().starts_with("www.github.com/")
+    {
+        Some(format!("https://{}", trimmed))
+    } else {
+        None
+    };
+
+    let (owner, repo_raw) = if let Some(url_str) = candidate_url {
+        let parsed = Url::parse(&url_str)
+            .map_err(|_| "Invalid GitHub URL. Use 'owner/repo' or 'https://github.com/owner/repo'.".to_string())?;
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        if host != "github.com" && host != "www.github.com" {
+            return Err(format!("Unsupported host '{}'. Only github.com URLs are supported.", host));
+        }
+
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+
+        if segments.len() < 2 {
+            return Err("Invalid GitHub URL: expected 'https://github.com/owner/repo'.".to_string());
+        }
+        (segments[0].to_string(), segments[1].to_string())
+    } else {
+        // Plain "owner/repo" shorthand
+        let clean = trimmed.trim_matches('/');
+        let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() != 2 {
+            return Err("Invalid GitHub repo format. Use 'owner/repo' or a full GitHub URL.".to_string());
+        }
+        (parts[0].to_string(), parts[1].to_string())
+    };
+
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(&repo_raw).to_string();
+
+    let is_valid_segment = |s: &str| -> bool {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    };
+
+    if !is_valid_segment(&owner) || !is_valid_segment(&repo) {
+        return Err("Invalid GitHub owner or repository name.".to_string());
+    }
+
+    Ok(format!("{}/{}", owner, repo))
+}
+
+fn build_github_headers(token: Option<&str>, etag: Option<&str>) -> (HeaderMap, bool) {
     let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static("WoWAddonVault/1.0"));
+    headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.github+json"));
+
+    let mut authenticated = false;
     if let Some(t) = token {
-        if !t.trim().is_empty() {
-            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", t.trim())) {
-                headers.insert("Authorization", val);
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", trimmed)) {
+                headers.insert(AUTHORIZATION, val);
+                authenticated = true;
             }
         }
     }
 
-    let repo_url = format!("https://api.github.com/repos/{}", clean_repo);
-    let repo_res = client
-        .get(&repo_url)
-        .headers(headers.clone())
+    if let Some(tag) = etag {
+        if let Ok(val) = HeaderValue::from_str(tag) {
+            headers.insert(IF_NONE_MATCH, val);
+        }
+    }
+
+    (headers, authenticated)
+}
+
+/// Performs a conditional GitHub API GET request with ETag caching (`If-None-Match`)
+/// and tracks `X-RateLimit-*` headers in `AppState`.
+pub async fn github_get_json(
+    state: &AppState,
+    url: &str,
+    token: Option<&str>,
+) -> Result<(StatusCode, Option<Value>), String> {
+    let cached = state.get_etag_entry(url).await;
+    let etag_ref = cached.as_ref().map(|c| c.etag.as_str());
+    let (headers, authenticated) = build_github_headers(token, etag_ref);
+
+    let res = state
+        .http
+        .get(url)
+        .headers(headers)
         .send()
         .await
         .map_err(|e| format!("GitHub request failed: {}", e))?;
 
-    if !repo_res.status().is_success() {
-        return Err(format!("GitHub repo error: HTTP {}", repo_res.status()));
+    let status = res.status();
+    state.update_rate_limit(res.headers(), authenticated).await;
+
+    if status == StatusCode::NOT_MODIFIED {
+        if let Some(entry) = cached {
+            return Ok((StatusCode::NOT_MODIFIED, Some(entry.body)));
+        }
+        return Err("GitHub returned 304 Not Modified without a cached payload".to_string());
     }
 
-    let repo_json: Value = repo_res
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse GitHub repo response: {}", e))?;
-
-    let name = repo_json["name"]
-        .as_str()
-        .unwrap_or(clean_repo)
-        .to_string();
-    let author = repo_json["owner"]["login"]
-        .as_str()
-        .unwrap_or("Unknown")
-        .to_string();
-    let summary = repo_json["description"]
-        .as_str()
-        .unwrap_or("GitHub WoW Addon")
-        .to_string();
-
-    let release_url = format!("https://api.github.com/repos/{}/releases/latest", clean_repo);
-    let rel_res = client
-        .get(&release_url)
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub release request failed: {}", e))?;
-
-    if !rel_res.status().is_success() {
-        return Err(format!(
-            "No published releases found for '{}'. Make sure you created a Release with a .zip asset.",
-            clean_repo
-        ));
+    if status == StatusCode::NOT_FOUND {
+        return Ok((StatusCode::NOT_FOUND, None));
     }
 
-    let rel_json: Value = rel_res
+    if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
+        let rl = state.get_rate_limit().await;
+        if rl.remaining == Some(0) {
+            return Err(if authenticated {
+                "GitHub API rate limit exceeded for your Personal Access Token. Please wait until reset.".to_string()
+            } else {
+                "GitHub API rate limit exceeded (60 req/hr unauthenticated). Add a free GitHub PAT in Settings for 5,000 req/hr.".to_string()
+            });
+        }
+        return Err(format!("GitHub API access denied: HTTP {}", status));
+    }
+
+    if !status.is_success() {
+        return Err(format!("GitHub API error: HTTP {}", status));
+    }
+
+    let response_etag = res
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let json: Value = res
         .json()
         .await
-        .map_err(|e| format!("Failed to parse GitHub release: {}", e))?;
+        .map_err(|e| format!("Failed to parse GitHub JSON response: {}", e))?;
 
-    let version = rel_json["tag_name"]
-        .as_str()
-        .unwrap_or("latest")
-        .to_string();
+    if let Some(etag) = response_etag {
+        state
+            .set_etag_entry(
+                url.to_string(),
+                GitHubEtagEntry {
+                    etag,
+                    body: json.clone(),
+                    updated_at: Utc::now().timestamp(),
+                },
+            )
+            .await;
+    }
 
+    Ok((status, Some(json)))
+}
+
+/// Selects the best GitHub release from a `/releases` array based on the requested channel.
+pub fn select_release_for_channel<'a>(
+    releases: &'a [Value],
+    release_channel: Option<&str>,
+) -> Option<&'a Value> {
+    let non_draft: Vec<&Value> = releases
+        .iter()
+        .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+        .collect();
+
+    if non_draft.is_empty() {
+        return None;
+    }
+
+    match release_channel.unwrap_or("release").to_lowercase().as_str() {
+        "alpha" => non_draft.into_iter().next(),
+        "beta" => non_draft
+            .iter()
+            .copied()
+            .find(|r| {
+                let tag = r["tag_name"].as_str().unwrap_or("").to_lowercase();
+                let name = r["name"].as_str().unwrap_or("").to_lowercase();
+                !tag.contains("alpha") && !name.contains("alpha")
+            })
+            .or_else(|| non_draft.into_iter().next()),
+        _ => non_draft
+            .iter()
+            .copied()
+            .find(|r| !r["prerelease"].as_bool().unwrap_or(false))
+            .or_else(|| non_draft.into_iter().next()),
+    }
+}
+
+/// Resolves the best `.zip` download URL from BigWigs Packager `release.json` metadata.
+pub fn match_release_json_asset(
+    release_meta: &Value,
+    zip_assets: &[(String, String)],
+    game_flavor: &str,
+) -> Option<String> {
+    let releases = release_meta["releases"].as_array()?;
+    let target_flavors: &[&str] = match game_flavor {
+        "forever" => &["forever"],
+        "classic_era" | "vanilla" => &["classic", "vanilla"],
+        "classic" => &["classic", "mists", "cata", "wrath", "bcc", "tbc"],
+        _ => &["mainline", "retail"],
+    };
+
+    // Prefer non-nolib builds first, then allow nolib if that's all that matches
+    for allow_nolib in [false, true] {
+        for rel in releases {
+            let is_nolib = rel["nolib"].as_bool().unwrap_or(false);
+            if is_nolib && !allow_nolib {
+                continue;
+            }
+            let filename = match rel["filename"].as_str() {
+                Some(f) => f.to_lowercase(),
+                None => continue,
+            };
+            let matches_flavor = rel["metadata"]
+                .as_array()
+                .map(|metas| {
+                    metas.iter().any(|m| {
+                        m["flavor"]
+                            .as_str()
+                            .map(|fl| target_flavors.contains(&fl.to_lowercase().as_str()))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+
+            if matches_flavor {
+                if let Some((_, url)) = zip_assets.iter().find(|(name, _)| *name == filename) {
+                    return Some(url.clone());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+async fn resolve_github_release_download_url(
+    state: &AppState,
+    rel_json: &Value,
+    game_flavor: Option<&str>,
+    token: Option<&str>,
+) -> Option<String> {
     let flavor = game_flavor.unwrap_or("retail").to_lowercase();
     let mut download_url = None;
 
@@ -102,55 +299,287 @@ pub async fn fetch_github_release(
             })
             .collect();
 
+        // 1. Prefer BigWigs Packager `release.json` when attached
         if !zip_assets.is_empty() {
-            if flavor == "classic" || flavor == "forever" {
-                // Prefer classic / era / vanilla assets
+            if let Some(rj_url) = assets.iter().find_map(|asset| {
+                let name = asset["name"].as_str()?;
+                if name.eq_ignore_ascii_case("release.json") {
+                    asset["browser_download_url"].as_str()
+                } else {
+                    None
+                }
+            }) {
+                let (headers, _) = build_github_headers(token, None);
+                if let Ok(resp) = state.http.get(rj_url).headers(headers).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(meta_json) = resp.json::<Value>().await {
+                            download_url = match_release_json_asset(&meta_json, &zip_assets, &flavor);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to filename heuristics
+        if download_url.is_none() && !zip_assets.is_empty() {
+            if flavor == "forever" {
+                if let Some((_, url)) = zip_assets
+                    .iter()
+                    .find(|(name, _)| name.contains("forever"))
+                {
+                    download_url = Some(url.clone());
+                }
+            } else if flavor == "classic" || flavor == "classic_era" {
                 if let Some((_, url)) = zip_assets.iter().find(|(name, _)| {
                     name.contains("classic")
                         || name.contains("era")
-                        || name.contains("forever")
                         || name.contains("vanilla")
+                        || name.contains("mists")
+                        || name.contains("cata")
                 }) {
                     download_url = Some(url.clone());
                 }
             } else {
-                // Retail: Prefer asset containing "retail" or WITHOUT classic/era tags
-                if let Some((_, url)) = zip_assets.iter().find(|(name, _)| name.contains("retail")) {
+                // Retail: Prefer asset containing "retail"/"mainline" or WITHOUT classic/era/forever tags
+                if let Some((_, url)) = zip_assets
+                    .iter()
+                    .find(|(name, _)| name.contains("retail") || name.contains("mainline"))
+                {
                     download_url = Some(url.clone());
                 } else if let Some((_, url)) = zip_assets.iter().find(|(name, _)| {
                     !name.contains("classic")
                         && !name.contains("era")
+                        && !name.contains("forever")
                         && !name.contains("bcc")
                         && !name.contains("tbc")
                         && !name.contains("cata")
                         && !name.contains("wotlk")
+                        && !name.contains("mists")
                         && !name.contains("vanilla")
                 }) {
                     download_url = Some(url.clone());
                 }
             }
 
-            // Fallback to first zip if flavor-specific match not found
             if download_url.is_none() {
                 download_url = Some(zip_assets[0].1.clone());
             }
         }
     }
 
-    let final_download_url = download_url
-        .or_else(|| rel_json["zipball_url"].as_str().map(|s| s.to_string()))
-        .ok_or_else(|| "Could not find a downloadable zip asset in this release".to_string())?;
-
-    Ok((name, author, summary, version, final_download_url))
+    download_url.or_else(|| rel_json["zipball_url"].as_str().map(|s| s.to_string()))
 }
 
-pub async fn fetch_wago_addon(slug_or_url: &str, game_flavor: Option<&str>) -> Result<Addon, String> {
+async fn fetch_github_default_branch_fallback(
+    state: &AppState,
+    clean_repo: &str,
+    known_default_branch: Option<&str>,
+    token: Option<&str>,
+) -> Result<(String, String, Option<String>), String> {
+    let default_branch = if let Some(branch) = known_default_branch {
+        branch.to_string()
+    } else {
+        let repo_url = format!("https://api.github.com/repos/{}", clean_repo);
+        let (_, repo_opt) = github_get_json(state, &repo_url, token).await?;
+        let repo_json = repo_opt
+            .ok_or_else(|| format!("GitHub repository '{}' not found.", clean_repo))?;
+        repo_json["default_branch"]
+            .as_str()
+            .unwrap_or("main")
+            .to_string()
+    };
+
+    let commit_url = format!(
+        "https://api.github.com/repos/{}/commits/{}",
+        clean_repo, default_branch
+    );
+    let (_, commit_opt) = github_get_json(state, &commit_url, token).await?;
+    let commit_json = commit_opt.ok_or_else(|| {
+        format!(
+            "No published releases or commits found for '{}' (branch '{}').",
+            clean_repo, default_branch
+        )
+    })?;
+
+    let sha = commit_json["sha"]
+        .as_str()
+        .ok_or_else(|| format!("Could not resolve latest commit SHA for '{}'.", clean_repo))?;
+
+    let short_sha = &sha[..sha.len().min(7)];
+    let version = format!("{}-{}", default_branch, short_sha);
+    let zipball_url = format!(
+        "https://api.github.com/repos/{}/zipball/{}",
+        clean_repo, sha
+    );
+    let commit_date = commit_json["commit"]["committer"]["date"]
+        .as_str()
+        .map(|s| s.split('T').next().unwrap_or(s).to_string());
+
+    Ok((version, zipball_url, commit_date))
+}
+
+async fn fetch_release_json_for_channel(
+    state: &AppState,
+    clean_repo: &str,
+    token: Option<&str>,
+    release_channel: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let channel = release_channel.unwrap_or("release").to_lowercase();
+    if channel == "beta" || channel == "alpha" {
+        let list_url = format!("https://api.github.com/repos/{}/releases?per_page=15", clean_repo);
+        let (status, body) = github_get_json(state, &list_url, token).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if let Some(arr) = body.as_ref().and_then(|v| v.as_array()) {
+            return Ok(select_release_for_channel(arr, Some(&channel)).cloned());
+        }
+        return Ok(None);
+    }
+
+    let latest_url = format!("https://api.github.com/repos/{}/releases/latest", clean_repo);
+    let (status, body) = github_get_json(state, &latest_url, token).await?;
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    Ok(body)
+}
+
+/// Fetches full GitHub repo metadata + latest release (or default-branch commit fallback).
+/// Used when adding, linking, or viewing details for a GitHub addon.
+pub async fn fetch_github_release(
+    state: &AppState,
+    repo: &str,
+    token: Option<&str>,
+    game_flavor: Option<&str>,
+    release_channel: Option<&str>,
+) -> Result<GitHubReleaseResult, String> {
+    let clean_repo = parse_github_repo(repo)?;
+
+    let repo_url = format!("https://api.github.com/repos/{}", clean_repo);
+    let (_, repo_opt) = github_get_json(state, &repo_url, token).await?;
+    let repo_json = repo_opt
+        .ok_or_else(|| format!("GitHub repository '{}' not found (HTTP 404).", clean_repo))?;
+
+    let name = repo_json["name"]
+        .as_str()
+        .unwrap_or(&clean_repo)
+        .to_string();
+    let author = repo_json["owner"]["login"]
+        .as_str()
+        .unwrap_or("Unknown")
+        .to_string();
+    let summary = repo_json["description"]
+        .as_str()
+        .unwrap_or("GitHub WoW Addon")
+        .to_string();
+    let default_branch = repo_json["default_branch"].as_str();
+
+    if let Some(rel_json) =
+        fetch_release_json_for_channel(state, &clean_repo, token, release_channel).await?
+    {
+        let version = rel_json["tag_name"]
+            .as_str()
+            .unwrap_or("latest")
+            .to_string();
+        let download_url =
+            resolve_github_release_download_url(state, &rel_json, game_flavor, token)
+                .await
+                .ok_or_else(|| "Could not find a downloadable zip asset in this release".to_string())?;
+        let release_date = rel_json["published_at"]
+            .as_str()
+            .map(|s| s.split('T').next().unwrap_or(s).to_string());
+        let changelog = rel_json["body"].as_str().map(|s| s.to_string());
+        let stability = if rel_json["prerelease"].as_bool().unwrap_or(false) {
+            "Beta".to_string()
+        } else {
+            "Release".to_string()
+        };
+
+        return Ok(GitHubReleaseResult {
+            repo: clean_repo,
+            name,
+            author,
+            summary,
+            version,
+            download_url,
+            release_date,
+            changelog,
+            stability,
+        });
+    }
+
+    // Fallback: no published releases -> track default branch latest commit SHA + zipball
+    let (version, download_url, release_date) =
+        fetch_github_default_branch_fallback(state, &clean_repo, default_branch, token).await?;
+
+    Ok(GitHubReleaseResult {
+        repo: clean_repo,
+        name,
+        author,
+        summary,
+        version,
+        download_url,
+        release_date,
+        changelog: Some("Tracked from default branch (no published GitHub Releases).".to_string()),
+        stability: "Branch".to_string(),
+    })
+}
+
+/// Lightweight update check for an already-tracked GitHub addon.
+/// Skips `/repos/{owner}/{repo}` completely when releases exist and leverages ETag `304 Not Modified`.
+pub async fn fetch_github_update(
+    state: &AppState,
+    repo: &str,
+    token: Option<&str>,
+    game_flavor: Option<&str>,
+    release_channel: Option<&str>,
+) -> Result<GitHubUpdateResult, String> {
+    let clean_repo = parse_github_repo(repo)?;
+
+    if let Some(rel_json) =
+        fetch_release_json_for_channel(state, &clean_repo, token, release_channel).await?
+    {
+        let version = rel_json["tag_name"]
+            .as_str()
+            .unwrap_or("latest")
+            .to_string();
+        let download_url =
+            resolve_github_release_download_url(state, &rel_json, game_flavor, token)
+                .await
+                .ok_or_else(|| "Could not find a downloadable zip asset in this release".to_string())?;
+        let release_date = rel_json["published_at"]
+            .as_str()
+            .map(|s| s.split('T').next().unwrap_or(s).to_string());
+
+        return Ok(GitHubUpdateResult {
+            version,
+            download_url,
+            release_date,
+        });
+    }
+
+    let (version, download_url, release_date) =
+        fetch_github_default_branch_fallback(state, &clean_repo, None, token).await?;
+
+    Ok(GitHubUpdateResult {
+        version,
+        download_url,
+        release_date,
+    })
+}
+
+pub async fn fetch_wago_addon(
+    state: &AppState,
+    slug_or_url: &str,
+    game_flavor: Option<&str>,
+) -> Result<Addon, String> {
     let slug = slug_or_url
         .trim()
         .trim_start_matches("https://addons.wago.io/addons/")
         .trim_end_matches('/');
 
-    let details = fetch_wago_details(slug, game_flavor).await?;
+    let details = fetch_wago_details(state, slug, game_flavor).await?;
 
     Ok(Addon {
         id: format!("wago:{}", slug),
@@ -173,6 +602,7 @@ pub async fn fetch_wago_addon(slug_or_url: &str, game_flavor: Option<&str>) -> R
 }
 
 pub async fn browse_wago(
+    state: &AppState,
     page: u32,
     query: Option<String>,
     category: Option<String>,
@@ -189,10 +619,9 @@ pub async fn browse_wago(
         }
     }
 
-    let client = reqwest::Client::new();
-    let res = client
+    let res = state
+        .http
         .get(&url)
-        .header("User-Agent", "WoWAddonVault/1.0")
         .header("X-Inertia", "true")
         .header("X-Inertia-Version", "c6db0d1fefc7506d695898e263277ce5")
         .send()
@@ -292,7 +721,15 @@ pub fn parse_catalogue_csv(content: &str) -> Vec<CatalogueEntry> {
     entries
 }
 
-pub async fn get_addon_catalogue() -> Vec<CatalogueEntry> {
+pub async fn get_addon_catalogue_with_index(
+    state: &AppState,
+    github_token: Option<&str>,
+) -> (Vec<CatalogueEntry>, CatalogueIndex) {
+    // 1. Check in-memory TTL cache first
+    if let Some(cached) = state.get_cached_catalogue().await {
+        return cached;
+    }
+
     let cache_file = crate::config::get_app_dir().join("addon_catalogue.csv");
     let cache_valid = if cache_file.exists() {
         if let Ok(metadata) = fs::metadata(&cache_file) {
@@ -316,51 +753,49 @@ pub async fn get_addon_catalogue() -> Vec<CatalogueEntry> {
         if let Ok(content) = fs::read_to_string(&cache_file) {
             let entries = parse_catalogue_csv(&content);
             if !entries.is_empty() {
-                return entries;
+                let index = CatalogueIndex::build(&entries);
+                state.set_cached_catalogue(entries.clone(), index.clone()).await;
+                return (entries, index);
             }
         }
     }
 
-    // Fetch from GitHub
-    let client = reqwest::Client::new();
-    let direct_url = "https://raw.githubusercontent.com/layday/github-wow-addon-catalogue/main/addons.csv";
-    let resp = client
-        .get(direct_url)
-        .header(USER_AGENT, "WoWAddonVault/1.0")
-        .send()
-        .await;
-
-    if let Ok(r) = resp {
+    // 2. Fetch raw CSV from GitHub using shared HTTP client
+    let direct_url =
+        "https://raw.githubusercontent.com/layday/github-wow-addon-catalogue/main/addons.csv";
+    if let Ok(r) = state.http.get(direct_url).send().await {
         if r.status().is_success() {
             if let Ok(content) = r.text().await {
                 if !content.trim().is_empty() {
                     let _ = fs::write(&cache_file, &content);
                     let entries = parse_catalogue_csv(&content);
                     if !entries.is_empty() {
-                        return entries;
+                        let index = CatalogueIndex::build(&entries);
+                        state.set_cached_catalogue(entries.clone(), index.clone()).await;
+                        return (entries, index);
                     }
                 }
             }
         }
     }
 
-    // Fallback: GitHub releases API for latest release asset
-    let rel_url = "https://api.github.com/repos/layday/github-wow-addon-catalogue/releases/latest";
-    if let Ok(r) = client.get(rel_url).header(USER_AGENT, "WoWAddonVault/1.0").send().await {
-        if r.status().is_success() {
-            if let Ok(json) = r.json::<Value>().await {
-                if let Some(assets) = json["assets"].as_array() {
-                    for asset in assets {
-                        let asset_name = asset["name"].as_str().unwrap_or("");
-                        if asset_name.ends_with(".csv") {
-                            if let Some(durl) = asset["browser_download_url"].as_str() {
-                                if let Ok(asset_res) = client.get(durl).header(USER_AGENT, "WoWAddonVault/1.0").send().await {
-                                    if asset_res.status().is_success() {
-                                        if let Ok(content) = asset_res.text().await {
-                                            let _ = fs::write(&cache_file, &content);
-                                            return parse_catalogue_csv(&content);
-                                        }
-                                    }
+    // 3. Fallback: GitHub releases API with ETag + optional PAT
+    let rel_url =
+        "https://api.github.com/repos/layday/github-wow-addon-catalogue/releases/latest";
+    if let Ok((_, Some(json))) = github_get_json(state, rel_url, github_token).await {
+        if let Some(assets) = json["assets"].as_array() {
+            for asset in assets {
+                let asset_name = asset["name"].as_str().unwrap_or("");
+                if asset_name.ends_with(".csv") {
+                    if let Some(durl) = asset["browser_download_url"].as_str() {
+                        if let Ok(asset_res) = state.http.get(durl).send().await {
+                            if asset_res.status().is_success() {
+                                if let Ok(content) = asset_res.text().await {
+                                    let _ = fs::write(&cache_file, &content);
+                                    let entries = parse_catalogue_csv(&content);
+                                    let index = CatalogueIndex::build(&entries);
+                                    state.set_cached_catalogue(entries.clone(), index.clone()).await;
+                                    return (entries, index);
                                 }
                             }
                         }
@@ -370,14 +805,24 @@ pub async fn get_addon_catalogue() -> Vec<CatalogueEntry> {
         }
     }
 
-    // Final fallback to cached file if exists
+    // 4. Final fallback to stale disk cache if present
     if cache_file.exists() {
         if let Ok(content) = fs::read_to_string(&cache_file) {
-            return parse_catalogue_csv(&content);
+            let entries = parse_catalogue_csv(&content);
+            let index = CatalogueIndex::build(&entries);
+            state.set_cached_catalogue(entries.clone(), index.clone()).await;
+            return (entries, index);
         }
     }
 
-    Vec::new()
+    (Vec::new(), CatalogueIndex::default())
+}
+
+pub async fn get_addon_catalogue(
+    state: &AppState,
+    github_token: Option<&str>,
+) -> Vec<CatalogueEntry> {
+    get_addon_catalogue_with_index(state, github_token).await.0
 }
 
 #[derive(Debug, Clone, Default)]
@@ -457,11 +902,14 @@ impl CatalogueIndex {
 // Tukui API Integration (https://api.tukui.org/v1)
 // ----------------------------------------------------
 
-pub async fn fetch_tukui_addons() -> Result<Vec<TukuiAddon>, String> {
-    let client = reqwest::Client::new();
-    let res = client
+pub async fn fetch_tukui_addons(state: &AppState) -> Result<Vec<TukuiAddon>, String> {
+    if let Some(cached) = state.get_cached_tukui().await {
+        return Ok(cached);
+    }
+
+    let res = state
+        .http
         .get("https://api.tukui.org/v1/addons")
-        .header(USER_AGENT, "WoWAddonVault/1.0")
         .send()
         .await
         .map_err(|e| format!("Tukui API error: {}", e))?;
@@ -475,20 +923,20 @@ pub async fn fetch_tukui_addons() -> Result<Vec<TukuiAddon>, String> {
         .await
         .map_err(|e| format!("Failed to parse Tukui addons JSON: {}", e))?;
 
+    state.set_cached_tukui(addons.clone()).await;
     Ok(addons)
 }
 
-pub async fn fetch_tukui_addon(slug: &str) -> Result<TukuiAddon, String> {
+pub async fn fetch_tukui_addon(state: &AppState, slug: &str) -> Result<TukuiAddon, String> {
     let clean_slug = slug
         .trim()
         .trim_start_matches("tukui:")
         .trim_start_matches('/');
 
-    let client = reqwest::Client::new();
     let url = format!("https://api.tukui.org/v1/addon/{}", clean_slug);
-    let res = client
+    let res = state
+        .http
         .get(&url)
-        .header(USER_AGENT, "WoWAddonVault/1.0")
         .send()
         .await
         .map_err(|e| format!("Tukui API error: {}", e))?;
@@ -510,6 +958,7 @@ pub async fn fetch_tukui_addon(slug: &str) -> Result<TukuiAddon, String> {
 // ----------------------------------------------------
 
 pub async fn search_github_addons(
+    state: &AppState,
     query: &str,
     token: Option<&str>,
 ) -> Result<Vec<WagoSearchResult>, String> {
@@ -518,28 +967,22 @@ pub async fn search_github_addons(
         return Ok(Vec::new());
     }
 
-    let client = reqwest::Client::new();
-    let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static("WoWAddonVault/1.0"));
-    if let Some(t) = token {
-        if !t.trim().is_empty() {
-            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", t.trim())) {
-                headers.insert("Authorization", val);
-            }
-        }
-    }
+    let (headers, authenticated) = build_github_headers(token, None);
 
     let url = format!(
         "https://api.github.com/search/repositories?q={}+topic:wow-addon&sort=stars&order=desc&per_page=10",
         urlencoding(clean_query)
     );
 
-    let res = client
+    let res = state
+        .http
         .get(&url)
         .headers(headers)
         .send()
         .await
         .map_err(|e| format!("GitHub Search error: {}", e))?;
+
+    state.update_rate_limit(res.headers(), authenticated).await;
 
     if !res.status().is_success() {
         return Ok(Vec::new());
@@ -579,6 +1022,7 @@ pub async fn search_github_addons(
 
 // Combined Browse with Tukui + GitHub Catalogue + Wago
 pub async fn browse_addons_combined(
+    state: &AppState,
     page: u32,
     query: Option<String>,
     category: Option<String>,
@@ -587,9 +1031,9 @@ pub async fn browse_addons_combined(
     let mut combined: Vec<WagoSearchResult> = Vec::new();
     let q_str = query.as_deref().unwrap_or("").trim().to_lowercase();
 
-    // 1. Check Tukui for matches
+    // 1. Check Tukui for matches (uses 15-min in-memory cache)
     if page == 1 {
-        if let Ok(tukui_list) = fetch_tukui_addons().await {
+        if let Ok(tukui_list) = fetch_tukui_addons(state).await {
             for t in tukui_list {
                 let matches_q = q_str.is_empty()
                     || t.name.to_lowercase().contains(&q_str)
@@ -611,8 +1055,8 @@ pub async fn browse_addons_combined(
         }
     }
 
-    // 2. Search GitHub Catalogue
-    let catalogue = get_addon_catalogue().await;
+    // 2. Search GitHub Catalogue (uses 1-hour in-memory cache)
+    let catalogue = get_addon_catalogue(state, github_token).await;
     if !q_str.is_empty() {
         let mut cat_matches = 0;
         for c in &catalogue {
@@ -638,7 +1082,7 @@ pub async fn browse_addons_combined(
 
     // 3. GitHub Search API (if query provided and not too short)
     if !q_str.is_empty() && q_str.len() >= 3 && combined.len() < 10 {
-        if let Ok(gh_results) = search_github_addons(&q_str, github_token).await {
+        if let Ok(gh_results) = search_github_addons(state, &q_str, github_token).await {
             for g in gh_results {
                 if !combined.iter().any(|existing| existing.slug.eq_ignore_ascii_case(&g.slug)) {
                     combined.push(g);
@@ -648,7 +1092,7 @@ pub async fn browse_addons_combined(
     }
 
     // 4. Query Wago (if it works, merge its results)
-    match browse_wago(page, query.clone(), category.clone()).await {
+    match browse_wago(state, page, query.clone(), category.clone()).await {
         Ok(wago_results) => {
             for w in wago_results {
                 if !combined.iter().any(|existing| existing.name.eq_ignore_ascii_case(&w.name)) {
@@ -684,20 +1128,23 @@ pub async fn browse_addons_combined(
     Ok(combined)
 }
 
-pub async fn fetch_wago_details(slug: &str, game_flavor: Option<&str>) -> Result<AddonDetails, String> {
+pub async fn fetch_wago_details(
+    state: &AppState,
+    slug: &str,
+    game_flavor: Option<&str>,
+) -> Result<AddonDetails, String> {
     let clean_slug = slug
         .trim()
         .trim_start_matches("https://addons.wago.io/addons/")
         .trim_end_matches('/');
 
     let flavor = game_flavor.unwrap_or("retail").to_lowercase();
-    let client = reqwest::Client::new();
 
     // 1. Fetch Main Addon Details
     let main_url = format!("https://addons.wago.io/addons/{}", clean_slug);
-    let res = client
+    let res = state
+        .http
         .get(&main_url)
-        .header("User-Agent", "WoWAddonVault/1.0")
         .header("X-Inertia", "true")
         .header("X-Inertia-Version", "c6db0d1fefc7506d695898e263277ce5")
         .send()
@@ -738,9 +1185,9 @@ pub async fn fetch_wago_details(slug: &str, game_flavor: Option<&str>) -> Result
     let versions_url = format!("https://addons.wago.io/addons/{}/versions", clean_slug);
     let mut versions = Vec::new();
 
-    if let Ok(v_res) = client
+    if let Ok(v_res) = state
+        .http
         .get(&versions_url)
-        .header("User-Agent", "WoWAddonVault/1.0")
         .header("X-Inertia", "true")
         .header("X-Inertia-Version", "c6db0d1fefc7506d695898e263277ce5")
         .send()

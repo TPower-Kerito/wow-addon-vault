@@ -253,8 +253,8 @@ export const SharePackModal: React.FC<Props> = ({
           added = await invoke<Addon>('add_addon_from_wago', { slug });
         }
 
-        // Install or update files
-        await invoke<Addon>('install_or_update', { addonId: added.id });
+        // Install or update files (skip duplicate metadata fetch)
+        await invoke<Addon>('install_or_update', { addonId: added.id, skipRefresh: true });
         successCount++;
       } catch (e) {
         console.error(`Failed to install pack item: ${item.name}`, e);

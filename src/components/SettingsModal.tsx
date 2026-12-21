@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import type { Settings } from '../types';
+import React, { useState, useEffect } from 'react';
+import type { Settings, GitHubRateLimit } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { X, Folder, Sparkles, Key, Check, AlertCircle, Layout, Gamepad2 } from 'lucide-react';
@@ -23,6 +23,21 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
   const [autoUpdateAddons, setAutoUpdateAddons] = useState(Boolean(settings.auto_update_addons));
   const [statusMsg, setStatusMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [detecting, setDetecting] = useState(false);
+  const [rateLimit, setRateLimit] = useState<GitHubRateLimit | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setWowPath(settings.wow_path || '');
+    setGithubToken(settings.github_token || '');
+    setDetailsViewMode((settings.details_view_mode as 'full' | 'drawer') || 'full');
+    setGameFlavor((settings.game_flavor as 'retail' | 'forever' | 'all') || 'retail');
+    setAutoUpdateAddons(Boolean(settings.auto_update_addons));
+    setStatusMsg(null);
+
+    invoke<GitHubRateLimit>('get_github_rate_limit')
+      .then((rl) => setRateLimit(rl))
+      .catch(() => {});
+  }, [isOpen, settings]);
 
   if (!isOpen) return null;
 
@@ -251,12 +266,31 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
 
           {/* GitHub Token Section */}
           <div className="space-y-2 pt-3 border-t border-[#262c3d]/60">
-            <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-              <Key size={14} className="text-purple-400" />
-              GitHub Personal Access Token (Optional)
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                <Key size={14} className="text-purple-400" />
+                GitHub Personal Access Token (Optional)
+              </label>
+              {rateLimit && rateLimit.remaining != null && rateLimit.limit != null && (
+                <span
+                  className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
+                    rateLimit.remaining <= 10
+                      ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                      : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                  }`}
+                  title={
+                    rateLimit.reset_at
+                      ? `Resets at ${new Date(rateLimit.reset_at * 1000).toLocaleTimeString()}`
+                      : undefined
+                  }
+                >
+                  API Quota: {rateLimit.remaining}/{rateLimit.limit}
+                  {rateLimit.authenticated ? ' (PAT)' : ''}
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-slate-400">
-              Only required if your custom addon repo is <strong>Private</strong>.
+              Raises GitHub API quota from <strong>60</strong> to <strong>5,000 req/hr</strong> and enables private addon repositories. ETag caching is active automatically.
             </p>
             <input
               type="password"

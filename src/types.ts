@@ -93,3 +93,10 @@ export interface AppUpdateInfo {
   download_url?: string | null;
   html_url: string;
 }
+
+export interface GitHubRateLimit {
+  remaining?: number | null;
+  limit?: number | null;
+  reset_at?: number | null;
+  authenticated: boolean;
+}

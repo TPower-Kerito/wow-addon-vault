@@ -130,3 +130,18 @@ pub struct TukuiAddon {
     pub directories: Option<Vec<String>>,
     pub last_update: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubEtagEntry {
+    pub etag: String,
+    pub body: serde_json::Value,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitHubRateLimit {
+    pub remaining: Option<u32>,
+    pub limit: Option<u32>,
+    pub reset_at: Option<i64>,
+    pub authenticated: bool,
+}

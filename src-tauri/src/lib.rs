@@ -3,16 +3,27 @@ pub mod config;
 pub mod sources;
 pub mod installer;
 pub mod scanner;
+pub mod state;
 
-use models::{Addon, AddonDetails, AddonVersion, AppUpdateInfo, ScannedAddon, Settings, WagoSearchResult};
+use std::sync::Arc;
+use models::{
+    Addon, AddonDetails, AddonVersion, AppUpdateInfo, GitHubRateLimit, ScannedAddon, Settings,
+    WagoSearchResult,
+};
+use state::AppState;
 
 #[tauri::command]
-fn get_settings() -> Settings {
-    config::load_settings()
+async fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> Result<Settings, String> {
+    let _guard = state.vault_lock.lock().await;
+    Ok(config::load_settings())
 }
 
 #[tauri::command]
-fn save_settings(settings: Settings) -> Result<(), String> {
+async fn save_settings(
+    state: tauri::State<'_, Arc<AppState>>,
+    settings: Settings,
+) -> Result<(), String> {
+    let _guard = state.vault_lock.lock().await;
     config::save_settings(&settings)
 }
 
@@ -22,7 +33,15 @@ fn auto_detect_wow_path() -> Option<String> {
 }
 
 #[tauri::command]
-fn get_addons() -> Vec<Addon> {
+async fn get_github_rate_limit(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<GitHubRateLimit, String> {
+    Ok(state.get_rate_limit().await)
+}
+
+#[tauri::command]
+async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>, String> {
+    let _guard = state.vault_lock.lock().await;
     let settings = config::load_settings();
     let addons = config::load_addons();
 
@@ -43,7 +62,7 @@ fn get_addons() -> Vec<Addon> {
             let converted = scanner::convert_scanned_to_addons(scanned);
             manual_addons.extend(converted);
             let _ = config::save_addons(&manual_addons);
-            return manual_addons;
+            return Ok(manual_addons);
         }
     }
 
@@ -78,7 +97,7 @@ fn get_addons() -> Vec<Addon> {
         let _ = config::save_addons(&unique_addons);
     }
 
-    unique_addons
+    Ok(unique_addons)
 }
 
 #[tauri::command]
@@ -88,10 +107,20 @@ fn scan_disk_addons() -> Result<Vec<ScannedAddon>, String> {
 }
 
 #[tauri::command]
-async fn import_scanned_addons(scanned: Vec<ScannedAddon>) -> Result<Vec<Addon>, String> {
-    let catalogue = sources::get_addon_catalogue().await;
-    let index = sources::CatalogueIndex::build(&catalogue);
+async fn import_scanned_addons(
+    state: tauri::State<'_, Arc<AppState>>,
+    scanned: Vec<ScannedAddon>,
+) -> Result<Vec<Addon>, String> {
+    let settings = {
+        let _guard = state.vault_lock.lock().await;
+        config::load_settings()
+    };
 
+    let (_, index) =
+        sources::get_addon_catalogue_with_index(state.inner(), settings.github_token.as_deref())
+            .await;
+
+    let _guard = state.vault_lock.lock().await;
     let current_addons = config::load_addons();
     let converted = scanner::convert_scanned_to_addons_with_catalogue(scanned, Some(&index));
 
@@ -165,23 +194,40 @@ async fn import_scanned_addons(scanned: Vec<ScannedAddon>) -> Result<Vec<Addon>,
 
 #[tauri::command]
 async fn browse_addons(
+    state: tauri::State<'_, Arc<AppState>>,
     page: u32,
     query: Option<String>,
     category: Option<String>,
 ) -> Result<Vec<WagoSearchResult>, String> {
-    let settings = config::load_settings();
-    sources::browse_addons_combined(page, query, category, settings.github_token.as_deref()).await
+    let settings = {
+        let _guard = state.vault_lock.lock().await;
+        config::load_settings()
+    };
+    sources::browse_addons_combined(
+        state.inner(),
+        page,
+        query,
+        category,
+        settings.github_token.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
-async fn get_addon_details(slug_or_id: String) -> Result<AddonDetails, String> {
-    let settings = config::load_settings();
+async fn get_addon_details(
+    state: tauri::State<'_, Arc<AppState>>,
+    slug_or_id: String,
+) -> Result<AddonDetails, String> {
+    let settings = {
+        let _guard = state.vault_lock.lock().await;
+        config::load_settings()
+    };
     let clean_id = slug_or_id.clone();
 
     // 1. Tukui check
     if clean_id.starts_with("tukui:") || clean_id == "elvui" || clean_id == "tukui" {
         let slug = clean_id.trim_start_matches("tukui:");
-        if let Ok(t) = sources::fetch_tukui_addon(slug).await {
+        if let Ok(t) = sources::fetch_tukui_addon(state.inner(), slug).await {
             return Ok(AddonDetails {
                 id: format!("tukui:{}", t.slug),
                 name: t.name.clone(),
@@ -210,32 +256,36 @@ async fn get_addon_details(slug_or_id: String) -> Result<AddonDetails, String> {
     // 2. GitHub check
     if clean_id.starts_with("github:") {
         let repo = clean_id.trim_start_matches("github:");
-        if let Ok((name, author, summary, ver, url)) = sources::fetch_github_release(
+        if let Ok(gh) = sources::fetch_github_release(
+            state.inner(),
             repo,
             settings.github_token.as_deref(),
             settings.game_flavor.as_deref(),
-        ).await {
+            None,
+        )
+        .await
+        {
             return Ok(AddonDetails {
-                id: format!("github:{}", repo),
-                name,
-                author,
-                summary: summary.clone(),
-                description: summary,
+                id: format!("github:{}", gh.repo),
+                name: gh.name,
+                author: gh.author,
+                summary: gh.summary.clone(),
+                description: gh.summary,
                 image_url: None,
                 screenshots: Vec::new(),
                 versions: vec![AddonVersion {
-                    version: ver.clone(),
+                    version: gh.version.clone(),
                     game_version: "Retail".to_string(),
-                    download_url: url.clone(),
-                    release_date: None,
-                    changelog: None,
-                    stability: Some("Release".to_string()),
+                    download_url: gh.download_url.clone(),
+                    release_date: gh.release_date,
+                    changelog: gh.changelog,
+                    stability: Some(gh.stability),
                 }],
-                download_url: Some(url),
-                website_url: Some(format!("https://github.com/{}", repo)),
+                download_url: Some(gh.download_url),
+                website_url: Some(format!("https://github.com/{}", gh.repo)),
                 source: "github".to_string(),
                 downloads: None,
-                latest_version: Some(ver),
+                latest_version: Some(gh.version),
             });
         }
     }
@@ -246,7 +296,7 @@ async fn get_addon_details(slug_or_id: String) -> Result<AddonDetails, String> {
         .trim_start_matches("local:")
         .trim_start_matches("github:");
 
-    match sources::fetch_wago_details(slug, settings.game_flavor.as_deref()).await {
+    match sources::fetch_wago_details(state.inner(), slug, settings.game_flavor.as_deref()).await {
         Ok(details) => Ok(details),
         Err(err) => {
             let addons = config::load_addons();
@@ -298,40 +348,43 @@ async fn get_addon_details(slug_or_id: String) -> Result<AddonDetails, String> {
 }
 
 #[tauri::command]
-async fn add_addon_from_github(repo: String) -> Result<Addon, String> {
-    let settings = config::load_settings();
-    let (name, author, summary, version, download_url) = sources::fetch_github_release(
+async fn add_addon_from_github(
+    state: tauri::State<'_, Arc<AppState>>,
+    repo: String,
+) -> Result<Addon, String> {
+    let settings = {
+        let _guard = state.vault_lock.lock().await;
+        config::load_settings()
+    };
+    let gh = sources::fetch_github_release(
+        state.inner(),
         &repo,
         settings.github_token.as_deref(),
         settings.game_flavor.as_deref(),
-    ).await?;
-
-    let clean_repo = repo
-        .trim()
-        .trim_start_matches("https://github.com/")
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .to_string();
+        None,
+    )
+    .await?;
 
     let addon = Addon {
-        id: format!("github:{}", clean_repo),
-        name,
-        author,
+        id: format!("github:{}", gh.repo),
+        name: gh.name,
+        author: gh.author,
         source: "github".to_string(),
-        repo: Some(clean_repo),
+        repo: Some(gh.repo),
         wago_slug: None,
         installed_version: None,
-        latest_version: Some(version),
+        latest_version: Some(gh.version),
         has_update: true,
         folders: Vec::new(),
-        download_url: Some(download_url),
-        summary: Some(summary),
+        download_url: Some(gh.download_url),
+        summary: Some(gh.summary),
         image_url: None,
-        updated_at: None,
+        updated_at: gh.release_date,
         ignored: None,
         release_channel: None,
     };
 
+    let _guard = state.vault_lock.lock().await;
     let mut addons = config::load_addons();
     if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
         addons[idx] = addon.clone();
@@ -344,17 +397,25 @@ async fn add_addon_from_github(repo: String) -> Result<Addon, String> {
 }
 
 #[tauri::command]
-async fn add_addon_from_wago(slug: String) -> Result<Addon, String> {
+async fn add_addon_from_wago(
+    state: tauri::State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Addon, String> {
     if slug.starts_with("github:") {
-        return add_addon_from_github(slug.trim_start_matches("github:").to_string()).await;
+        return add_addon_from_github(state, slug.trim_start_matches("github:").to_string()).await;
     }
     if slug.starts_with("tukui:") {
-        return add_addon_from_tukui(slug.trim_start_matches("tukui:").to_string()).await;
+        return add_addon_from_tukui(state, slug.trim_start_matches("tukui:").to_string()).await;
     }
-    let settings = config::load_settings();
-    let addon = sources::fetch_wago_addon(&slug, settings.game_flavor.as_deref()).await?;
-    let mut addons = config::load_addons();
+    let settings = {
+        let _guard = state.vault_lock.lock().await;
+        config::load_settings()
+    };
+    let addon =
+        sources::fetch_wago_addon(state.inner(), &slug, settings.game_flavor.as_deref()).await?;
 
+    let _guard = state.vault_lock.lock().await;
+    let mut addons = config::load_addons();
     if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
         addons[idx] = addon.clone();
     } else {
@@ -366,8 +427,11 @@ async fn add_addon_from_wago(slug: String) -> Result<Addon, String> {
 }
 
 #[tauri::command]
-async fn add_addon_from_tukui(slug: String) -> Result<Addon, String> {
-    let t = sources::fetch_tukui_addon(&slug).await?;
+async fn add_addon_from_tukui(
+    state: tauri::State<'_, Arc<AppState>>,
+    slug: String,
+) -> Result<Addon, String> {
+    let t = sources::fetch_tukui_addon(state.inner(), &slug).await?;
     let folders = t.directories.clone().unwrap_or_else(|| vec![t.name.clone()]);
     let addon = Addon {
         id: format!("tukui:{}", t.slug),
@@ -388,6 +452,7 @@ async fn add_addon_from_tukui(slug: String) -> Result<Addon, String> {
         release_channel: None,
     };
 
+    let _guard = state.vault_lock.lock().await;
     let mut addons = config::load_addons();
     if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
         addons[idx] = addon.clone();
@@ -401,45 +466,49 @@ async fn add_addon_from_tukui(slug: String) -> Result<Addon, String> {
 
 #[tauri::command]
 async fn link_addon_source(
+    state: tauri::State<'_, Arc<AppState>>,
     addon_id: String,
     source: String,
     target: String,
 ) -> Result<Addon, String> {
-    let settings = config::load_settings();
-    let mut addons = config::load_addons();
-    let idx = addons
-        .iter()
-        .position(|a| a.id == addon_id)
-        .ok_or_else(|| "Addon not found in vault".to_string())?;
+    let (settings, mut item) = {
+        let _guard = state.vault_lock.lock().await;
+        let settings = config::load_settings();
+        let addons = config::load_addons();
+        let item = addons
+            .into_iter()
+            .find(|a| a.id == addon_id)
+            .ok_or_else(|| "Addon not found in vault".to_string())?;
+        (settings, item)
+    };
 
     let clean_target = target.trim();
     if clean_target.is_empty() {
         return Err("Target cannot be empty.".to_string());
     }
 
-    let mut item = addons[idx].clone();
-
     if source == "github" {
-        let clean_repo = clean_target
-            .trim_start_matches("https://github.com/")
-            .trim_end_matches('/')
-            .trim_end_matches(".git")
-            .to_string();
+        let clean_repo = sources::parse_github_repo(clean_target)?;
 
-        if let Ok((name, _, summary, ver, url)) = sources::fetch_github_release(
+        if let Ok(gh) = sources::fetch_github_release(
+            state.inner(),
             &clean_repo,
             settings.github_token.as_deref(),
             settings.game_flavor.as_deref(),
-        ).await {
-            item.name = name;
+            item.release_channel.as_deref(),
+        )
+        .await
+        {
+            item.name = gh.name;
             item.source = "github".to_string();
-            item.id = format!("github:{}", clean_repo);
-            item.repo = Some(clean_repo);
+            item.id = format!("github:{}", gh.repo);
+            item.repo = Some(gh.repo);
             item.wago_slug = None;
-            item.latest_version = Some(ver.clone());
-            item.download_url = Some(url);
-            item.summary = Some(summary);
-            item.has_update = is_version_newer(item.installed_version.as_deref(), Some(&ver));
+            item.latest_version = Some(gh.version.clone());
+            item.download_url = Some(gh.download_url);
+            item.summary = Some(gh.summary);
+            item.updated_at = gh.release_date;
+            item.has_update = is_version_newer(item.installed_version.as_deref(), Some(&gh.version));
         } else {
             item.source = "github".to_string();
             item.id = format!("github:{}", clean_repo);
@@ -453,7 +522,7 @@ async fn link_addon_source(
             .trim_start_matches("https://api.tukui.org/v1/addon/")
             .trim_end_matches('/');
 
-        if let Ok(t) = sources::fetch_tukui_addon(slug).await {
+        if let Ok(t) = sources::fetch_tukui_addon(state.inner(), slug).await {
             item.name = t.name;
             item.source = "tukui".to_string();
             item.id = format!("tukui:{}", t.slug);
@@ -476,7 +545,9 @@ async fn link_addon_source(
             .trim_start_matches("https://addons.wago.io/addons/")
             .trim_end_matches('/');
 
-        if let Ok(wago) = sources::fetch_wago_addon(slug, settings.game_flavor.as_deref()).await {
+        if let Ok(wago) =
+            sources::fetch_wago_addon(state.inner(), slug, settings.game_flavor.as_deref()).await
+        {
             item.name = wago.name;
             item.source = "wago".to_string();
             item.id = format!("wago:{}", slug);
@@ -497,52 +568,69 @@ async fn link_addon_source(
         return Err("Invalid source type. Supported: github, wago, tukui".to_string());
     }
 
-    addons[idx] = item.clone();
-    config::save_addons(&addons)?;
+    let _guard = state.vault_lock.lock().await;
+    let mut addons = config::load_addons();
+    if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
+        addons[idx] = item.clone();
+        config::save_addons(&addons)?;
+    }
     Ok(item)
 }
 
 #[tauri::command]
 async fn install_specific_version(
+    state: tauri::State<'_, Arc<AppState>>,
     addon_id: String,
     version: String,
     download_url: String,
 ) -> Result<Addon, String> {
-    let settings = config::load_settings();
-    if settings.wow_path.trim().is_empty() {
-        return Err("Please set your WoW path in Settings before installing.".to_string());
-    }
-
-    let mut addons = config::load_addons();
-    let mut target = if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
-        addons[idx].clone()
-    } else {
-        let clean_slug = addon_id.trim_start_matches("wago:");
-        Addon {
-            id: addon_id.clone(),
-            name: clean_slug.to_string(),
-            author: "Author".to_string(),
-            source: "wago".to_string(),
-            repo: None,
-            wago_slug: Some(clean_slug.to_string()),
-            installed_version: None,
-            latest_version: Some(version.clone()),
-            has_update: true,
-            folders: Vec::new(),
-            download_url: Some(download_url.clone()),
-            summary: None,
-            image_url: None,
-            updated_at: None,
-            ignored: None,
-            release_channel: None,
+    let (settings, mut target) = {
+        let _guard = state.vault_lock.lock().await;
+        let settings = config::load_settings();
+        if settings.wow_path.trim().is_empty() {
+            return Err("Please set your WoW path in Settings before installing.".to_string());
         }
+
+        let addons = config::load_addons();
+        let target = if let Some(existing) = addons.into_iter().find(|a| a.id == addon_id) {
+            existing
+        } else {
+            let clean_slug = addon_id.trim_start_matches("wago:");
+            Addon {
+                id: addon_id.clone(),
+                name: clean_slug.to_string(),
+                author: "Author".to_string(),
+                source: "wago".to_string(),
+                repo: None,
+                wago_slug: Some(clean_slug.to_string()),
+                installed_version: None,
+                latest_version: Some(version.clone()),
+                has_update: true,
+                folders: Vec::new(),
+                download_url: Some(download_url.clone()),
+                summary: None,
+                image_url: None,
+                updated_at: None,
+                ignored: None,
+                release_channel: None,
+            }
+        };
+        (settings, target)
     };
 
     target.latest_version = Some(version);
     target.download_url = Some(download_url);
 
-    installer::install_or_update_addon(&mut target, &settings.wow_path, settings.github_token.as_deref()).await?;
+    installer::install_or_update_addon(
+        &state.http,
+        &mut target,
+        &settings.wow_path,
+        settings.github_token.as_deref(),
+    )
+    .await?;
 
+    let _guard = state.vault_lock.lock().await;
+    let mut addons = config::load_addons();
     if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
         addons[idx] = target.clone();
     } else {
@@ -642,50 +730,80 @@ fn is_version_newer(installed: Option<&str>, latest: Option<&str>) -> bool {
 }
 
 #[tauri::command]
-async fn install_or_update(addon_id: String) -> Result<Addon, String> {
-    let settings = config::load_settings();
-    if settings.wow_path.trim().is_empty() {
-        return Err("Please set your WoW path in Settings before installing addons.".to_string());
-    }
-
-    let mut addons = config::load_addons();
-    let idx = addons
-        .iter()
-        .position(|a| a.id == addon_id)
-        .ok_or_else(|| "Addon not found in vault".to_string())?;
-
-    let mut target = addons[idx].clone();
-
-    if target.source == "github" {
-        if let Some(repo) = &target.repo {
-            if let Ok((_, _, _, ver, url)) = sources::fetch_github_release(
-                repo,
-                settings.github_token.as_deref(),
-                settings.game_flavor.as_deref(),
-            ).await {
-                target.latest_version = Some(ver);
-                target.download_url = Some(url);
-            }
+async fn install_or_update(
+    state: tauri::State<'_, Arc<AppState>>,
+    addon_id: String,
+    skip_refresh: Option<bool>,
+) -> Result<Addon, String> {
+    let (settings, mut target) = {
+        let _guard = state.vault_lock.lock().await;
+        let settings = config::load_settings();
+        if settings.wow_path.trim().is_empty() {
+            return Err("Please set your WoW path in Settings before installing addons.".to_string());
         }
-    } else if target.source == "tukui" {
-        let slug = target.id.trim_start_matches("tukui:").to_string();
-        if let Ok(t) = sources::fetch_tukui_addon(&slug).await {
-            target.latest_version = Some(t.version);
-            target.download_url = Some(t.url);
-        }
-    } else if target.source == "wago" {
-        if let Some(slug) = &target.wago_slug {
-            match sources::fetch_wago_addon(slug, settings.game_flavor.as_deref()).await {
-                Ok(updated_wago) => {
-                    target.latest_version = updated_wago.latest_version;
-                    target.download_url = updated_wago.download_url;
+
+        let addons = config::load_addons();
+        let target = addons
+            .into_iter()
+            .find(|a| a.id == addon_id)
+            .ok_or_else(|| "Addon not found in vault".to_string())?;
+        (settings, target)
+    };
+
+    let should_refresh = !skip_refresh.unwrap_or(false) || target.download_url.is_none();
+
+    if should_refresh {
+        if target.source == "github" {
+            if let Some(repo) = &target.repo {
+                match sources::fetch_github_update(
+                    state.inner(),
+                    repo,
+                    settings.github_token.as_deref(),
+                    settings.game_flavor.as_deref(),
+                    target.release_channel.as_deref(),
+                )
+                .await
+                {
+                    Ok(upd) => {
+                        target.latest_version = Some(upd.version);
+                        target.download_url = Some(upd.download_url);
+                        if upd.release_date.is_some() {
+                            target.updated_at = upd.release_date;
+                        }
+                    }
+                    Err(err) => {
+                        if target.download_url.is_none() {
+                            return Err(format!("Could not fetch GitHub release: {}", err));
+                        }
+                    }
                 }
-                Err(err) => {
-                    if target.download_url.is_none() {
-                        target.has_update = false;
-                        addons[idx] = target.clone();
-                        let _ = config::save_addons(&addons);
-                        return Err(format!("Could not fetch download file from Wago: {}", err));
+            }
+        } else if target.source == "tukui" {
+            let slug = target.id.trim_start_matches("tukui:").to_string();
+            if let Ok(t) = sources::fetch_tukui_addon(state.inner(), &slug).await {
+                target.latest_version = Some(t.version);
+                target.download_url = Some(t.url);
+            }
+        } else if target.source == "wago" {
+            if let Some(slug) = &target.wago_slug {
+                match sources::fetch_wago_addon(state.inner(), slug, settings.game_flavor.as_deref())
+                    .await
+                {
+                    Ok(updated_wago) => {
+                        target.latest_version = updated_wago.latest_version;
+                        target.download_url = updated_wago.download_url;
+                    }
+                    Err(err) => {
+                        if target.download_url.is_none() {
+                            target.has_update = false;
+                            let _guard = state.vault_lock.lock().await;
+                            let mut addons = config::load_addons();
+                            if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
+                                addons[idx] = target.clone();
+                                let _ = config::save_addons(&addons);
+                            }
+                            return Err(format!("Could not fetch download file from Wago: {}", err));
+                        }
                     }
                 }
             }
@@ -694,30 +812,50 @@ async fn install_or_update(addon_id: String) -> Result<Addon, String> {
 
     if target.download_url.is_none() {
         target.has_update = false;
-        addons[idx] = target.clone();
-        let _ = config::save_addons(&addons);
+        let _guard = state.vault_lock.lock().await;
+        let mut addons = config::load_addons();
+        if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
+            addons[idx] = target.clone();
+            let _ = config::save_addons(&addons);
+        }
         return Err(format!("No downloadable file found for {}", target.name));
     }
 
-    installer::install_or_update_addon(&mut target, &settings.wow_path, settings.github_token.as_deref()).await?;
+    installer::install_or_update_addon(
+        &state.http,
+        &mut target,
+        &settings.wow_path,
+        settings.github_token.as_deref(),
+    )
+    .await?;
 
     target.has_update = false;
-    addons[idx] = target.clone();
-    config::save_addons(&addons)?;
+
+    let _guard = state.vault_lock.lock().await;
+    let mut addons = config::load_addons();
+    if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
+        addons[idx] = target.clone();
+        config::save_addons(&addons)?;
+    }
 
     Ok(target)
 }
 
 #[tauri::command]
-async fn check_all_updates() -> Result<Vec<Addon>, String> {
-    let settings = config::load_settings();
-    let addons = config::load_addons();
+async fn check_all_updates(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<Addon>, String> {
+    let (settings, addons) = {
+        let _guard = state.vault_lock.lock().await;
+        (config::load_settings(), config::load_addons())
+    };
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     let mut join_set = tokio::task::JoinSet::new();
 
     for (idx, mut addon) in addons.into_iter().enumerate() {
         let sem = semaphore.clone();
+        let app_state = state.inner().clone();
         let token = settings.github_token.clone();
         let flavor = settings.game_flavor.clone();
 
@@ -731,20 +869,28 @@ async fn check_all_updates() -> Result<Vec<Addon>, String> {
 
             if addon.source == "github" {
                 if let Some(repo) = &addon.repo {
-                    if let Ok((_, _, _, ver, url)) = sources::fetch_github_release(
+                    if let Ok(upd) = sources::fetch_github_update(
+                        &app_state,
                         repo,
                         token.as_deref(),
                         flavor.as_deref(),
-                    ).await {
-                        let has_new = is_version_newer(addon.installed_version.as_deref(), Some(&ver));
-                        addon.latest_version = Some(ver);
-                        addon.download_url = Some(url);
+                        addon.release_channel.as_deref(),
+                    )
+                    .await
+                    {
+                        let has_new =
+                            is_version_newer(addon.installed_version.as_deref(), Some(&upd.version));
+                        addon.latest_version = Some(upd.version);
+                        addon.download_url = Some(upd.download_url);
+                        if upd.release_date.is_some() {
+                            addon.updated_at = upd.release_date;
+                        }
                         addon.has_update = has_new;
                     }
                 }
             } else if addon.source == "tukui" {
                 let slug = addon.id.trim_start_matches("tukui:").to_string();
-                if let Ok(t) = sources::fetch_tukui_addon(&slug).await {
+                if let Ok(t) = sources::fetch_tukui_addon(&app_state, &slug).await {
                     let has_new = is_version_newer(addon.installed_version.as_deref(), Some(&t.version));
                     addon.latest_version = Some(t.version);
                     addon.download_url = Some(t.url);
@@ -755,7 +901,9 @@ async fn check_all_updates() -> Result<Vec<Addon>, String> {
                 }
             } else if addon.source == "wago" {
                 if let Some(slug) = &addon.wago_slug {
-                    if let Ok(wago_addon) = sources::fetch_wago_addon(slug, flavor.as_deref()).await {
+                    if let Ok(wago_addon) =
+                        sources::fetch_wago_addon(&app_state, slug, flavor.as_deref()).await
+                    {
                         let has_new = is_version_newer(
                             addon.installed_version.as_deref(),
                             wago_addon.latest_version.as_deref(),
@@ -787,12 +935,17 @@ async fn check_all_updates() -> Result<Vec<Addon>, String> {
     indexed_addons.sort_by_key(|(idx, _)| *idx);
     let final_addons: Vec<Addon> = indexed_addons.into_iter().map(|(_, a)| a).collect();
 
+    let _guard = state.vault_lock.lock().await;
     config::save_addons(&final_addons)?;
     Ok(final_addons)
 }
 
 #[tauri::command]
-fn delete_addon(addon_id: String) -> Result<(), String> {
+async fn delete_addon(
+    state: tauri::State<'_, Arc<AppState>>,
+    addon_id: String,
+) -> Result<(), String> {
+    let _guard = state.vault_lock.lock().await;
     let settings = config::load_settings();
     let mut addons = config::load_addons();
 
@@ -939,7 +1092,12 @@ fn recursive_clean_saved_vars(
 }
 
 #[tauri::command]
-fn toggle_addon_ignore(addon_id: String, ignore: bool) -> Result<Addon, String> {
+async fn toggle_addon_ignore(
+    state: tauri::State<'_, Arc<AppState>>,
+    addon_id: String,
+    ignore: bool,
+) -> Result<Addon, String> {
+    let _guard = state.vault_lock.lock().await;
     let mut addons = config::load_addons();
     let idx = addons
         .iter()
@@ -955,7 +1113,12 @@ fn toggle_addon_ignore(addon_id: String, ignore: bool) -> Result<Addon, String> 
 }
 
 #[tauri::command]
-fn set_addon_release_channel(addon_id: String, channel: String) -> Result<Addon, String> {
+async fn set_addon_release_channel(
+    state: tauri::State<'_, Arc<AppState>>,
+    addon_id: String,
+    channel: String,
+) -> Result<Addon, String> {
+    let _guard = state.vault_lock.lock().await;
     let mut addons = config::load_addons();
     let idx = addons
         .iter()
@@ -968,28 +1131,21 @@ fn set_addon_release_channel(addon_id: String, channel: String) -> Result<Addon,
 }
 
 #[tauri::command]
-async fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
+async fn check_app_update(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Option<AppUpdateInfo>, String> {
+    let settings = {
+        let _guard = state.vault_lock.lock().await;
+        config::load_settings()
+    };
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let url = "https://api.github.com/repos/TPower-Kerito/wow-addon-vault/releases/latest";
 
-    let client = reqwest::Client::new();
-    let res = match client
-        .get(url)
-        .header("User-Agent", "WoWAddonVault/1.0")
-        .send()
+    let json = match sources::github_get_json(state.inner(), url, settings.github_token.as_deref())
         .await
     {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
-    };
-
-    if !res.status().is_success() {
-        return Ok(None);
-    }
-
-    let json: serde_json::Value = match res.json().await {
-        Ok(j) => j,
-        Err(_) => return Ok(None),
+        Ok((_, Some(j))) => j,
+        _ => return Ok(None),
     };
 
     let tag_name = json["tag_name"]
@@ -1045,15 +1201,14 @@ async fn check_app_update() -> Result<Option<AppUpdateInfo>, String> {
 
 #[tauri::command]
 #[allow(unreachable_code)]
-async fn install_app_update(download_url: Option<String>) -> Result<(), String> {
+async fn install_app_update(
+    state: tauri::State<'_, Arc<AppState>>,
+    download_url: Option<String>,
+) -> Result<(), String> {
     let url = download_url.ok_or_else(|| "No update download URL available.".to_string())?;
 
-    let client = reqwest::Client::builder()
-        .user_agent("WoWAddonVault/1.0")
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let res = client
+    let res = state
+        .http
         .get(&url)
         .send()
         .await
@@ -1155,6 +1310,7 @@ pub fn run() {
     }
 
     tauri::Builder::default()
+        .manage(Arc::new(AppState::new()))
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_log::Builder::default()
@@ -1165,6 +1321,7 @@ pub fn run() {
             get_settings,
             save_settings,
             auto_detect_wow_path,
+            get_github_rate_limit,
             get_addons,
             scan_disk_addons,
             import_scanned_addons,
@@ -1296,5 +1453,155 @@ mod tests {
         assert_eq!(elvui.source, "tukui");
         assert_eq!(elvui.id, "tukui:elvui");
         assert_eq!(elvui.folders.len(), 3);
+    }
+
+    #[test]
+    fn test_parse_github_repo_variants() {
+        // Valid shorthands & URLs
+        assert_eq!(sources::parse_github_repo("WeakAuras/WeakAuras2").unwrap(), "WeakAuras/WeakAuras2");
+        assert_eq!(sources::parse_github_repo("WeakAuras/WeakAuras2.git").unwrap(), "WeakAuras/WeakAuras2");
+        assert_eq!(sources::parse_github_repo("github:BigWigsMods/BigWigs").unwrap(), "BigWigsMods/BigWigs");
+        assert_eq!(
+            sources::parse_github_repo("https://github.com/DeadlyBossMods/DBM-Retail").unwrap(),
+            "DeadlyBossMods/DBM-Retail"
+        );
+        assert_eq!(
+            sources::parse_github_repo("http://github.com/owner/my.addon/").unwrap(),
+            "owner/my.addon"
+        );
+        assert_eq!(
+            sources::parse_github_repo("https://www.github.com/owner/repo/releases/tag/v1.2.3").unwrap(),
+            "owner/repo"
+        );
+        assert_eq!(
+            sources::parse_github_repo("https://github.com/owner/repo/tree/main?tab=readme#top").unwrap(),
+            "owner/repo"
+        );
+        assert_eq!(
+            sources::parse_github_repo("github.com/owner/repo/releases").unwrap(),
+            "owner/repo"
+        );
+        assert_eq!(
+            sources::parse_github_repo("www.github.com/owner/repo.git").unwrap(),
+            "owner/repo"
+        );
+
+        // Invalid inputs
+        assert!(sources::parse_github_repo("").is_err());
+        assert!(sources::parse_github_repo("only-owner").is_err());
+        assert!(sources::parse_github_repo("https://gitlab.com/owner/repo").is_err());
+        assert!(sources::parse_github_repo("https://github.com/only-owner").is_err());
+        assert!(sources::parse_github_repo("../evil").is_err());
+    }
+
+    #[test]
+    fn test_github_etag_cache_persistence() {
+        use std::collections::HashMap;
+        use crate::models::GitHubEtagEntry;
+
+        let tmp_dir = std::env::temp_dir().join(format!("wow_vault_etag_test_{}", std::process::id()));
+        let cache_file = tmp_dir.join("github_etag_cache.json");
+
+        let mut cache = HashMap::new();
+        let url = "https://api.github.com/repos/WeakAuras/WeakAuras2/releases/latest".to_string();
+        cache.insert(
+            url.clone(),
+            GitHubEtagEntry {
+                etag: "W/\"abc123\"".to_string(),
+                body: serde_json::json!({ "tag_name": "5.19.0" }),
+                updated_at: 1700000000,
+            },
+        );
+
+        config::save_github_etag_cache_to(&cache_file, &cache).unwrap();
+        let loaded = config::load_github_etag_cache_from(&cache_file);
+
+        assert_eq!(loaded.len(), 1);
+        let entry = loaded.get(&url).unwrap();
+        assert_eq!(entry.etag, "W/\"abc123\"");
+        assert_eq!(entry.body["tag_name"].as_str(), Some("5.19.0"));
+        assert_eq!(entry.updated_at, 1700000000);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_release_channel_and_release_json_matching() {
+        let releases = vec![
+            serde_json::json!({ "tag_name": "v2.0.0-draft", "draft": true, "prerelease": false }),
+            serde_json::json!({ "tag_name": "v2.0.0-alpha.1", "draft": false, "prerelease": true }),
+            serde_json::json!({ "tag_name": "v2.0.0-beta.1", "draft": false, "prerelease": true }),
+            serde_json::json!({ "tag_name": "v1.9.0", "draft": false, "prerelease": false }),
+        ];
+
+        assert_eq!(
+            sources::select_release_for_channel(&releases, Some("release"))
+                .unwrap()["tag_name"]
+                .as_str(),
+            Some("v1.9.0")
+        );
+        assert_eq!(
+            sources::select_release_for_channel(&releases, Some("beta"))
+                .unwrap()["tag_name"]
+                .as_str(),
+            Some("v2.0.0-beta.1")
+        );
+        assert_eq!(
+            sources::select_release_for_channel(&releases, Some("alpha"))
+                .unwrap()["tag_name"]
+                .as_str(),
+            Some("v2.0.0-alpha.1")
+        );
+
+        let release_meta = serde_json::json!({
+            "releases": [
+                {
+                    "filename": "MyAddon-v1.0-nolib.zip",
+                    "nolib": true,
+                    "metadata": [{ "flavor": "mainline", "interface": 110105 }]
+                },
+                {
+                    "filename": "MyAddon-v1.0.zip",
+                    "nolib": false,
+                    "metadata": [{ "flavor": "mainline", "interface": 110105 }]
+                },
+                {
+                    "filename": "MyAddon-v1.0-forever.zip",
+                    "nolib": false,
+                    "metadata": [{ "flavor": "forever", "interface": 16001 }]
+                }
+            ]
+        });
+
+        let zip_assets = vec![
+            ("myaddon-v1.0-nolib.zip".to_string(), "https://dl/nolib.zip".to_string()),
+            ("myaddon-v1.0.zip".to_string(), "https://dl/retail.zip".to_string()),
+            ("myaddon-v1.0-forever.zip".to_string(), "https://dl/forever.zip".to_string()),
+        ];
+
+        assert_eq!(
+            sources::match_release_json_asset(&release_meta, &zip_assets, "retail").as_deref(),
+            Some("https://dl/retail.zip")
+        );
+        assert_eq!(
+            sources::match_release_json_asset(&release_meta, &zip_assets, "forever").as_deref(),
+            Some("https://dl/forever.zip")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_header_parsing() {
+        let state = AppState::new();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", "4982".parse().unwrap());
+        headers.insert("x-ratelimit-limit", "5000".parse().unwrap());
+        headers.insert("x-ratelimit-reset", "1799999999".parse().unwrap());
+
+        state.update_rate_limit(&headers, true).await;
+        let rl = state.get_rate_limit().await;
+        assert_eq!(rl.remaining, Some(4982));
+        assert_eq!(rl.limit, Some(5000));
+        assert_eq!(rl.reset_at, Some(1799999999));
+        assert!(rl.authenticated);
     }
 }

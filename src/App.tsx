@@ -324,7 +324,10 @@ export function App() {
       } else {
         added = await invoke<Addon>('add_addon_from_wago', { slug });
       }
-      const updated = await invoke<Addon>('install_or_update', { addonId: added.id });
+      const updated = await invoke<Addon>('install_or_update', {
+        addonId: added.id,
+        skipRefresh: true,
+      });
 
       setAddons((prev) => {
         const exists = prev.some((a) => a.id === updated.id);
@@ -351,7 +354,10 @@ export function App() {
     setInstallingId(`github:${repo}`);
     try {
       const added = await invoke<Addon>('add_addon_from_github', { repo });
-      const installed = await invoke<Addon>('install_or_update', { addonId: added.id });
+      const installed = await invoke<Addon>('install_or_update', {
+        addonId: added.id,
+        skipRefresh: true,
+      });
 
       setAddons((prev) => {
         const exists = prev.some((a) => a.id === installed.id);

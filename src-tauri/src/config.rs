@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::models::{Addon, Settings};
+use crate::models::{Addon, GitHubEtagEntry, Settings};
 
 pub fn get_app_dir() -> PathBuf {
     let dir = dirs::data_dir()
@@ -68,6 +69,50 @@ pub fn load_addons() -> Vec<Addon> {
 pub fn save_addons(addons: &[Addon]) -> Result<(), String> {
     let file = get_app_dir().join("addons.json");
     atomic_write_json(&file, addons)
+}
+
+pub fn load_github_etag_cache_from(file: &Path) -> HashMap<String, GitHubEtagEntry> {
+    if let Ok(content) = fs::read_to_string(file) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, GitHubEtagEntry>>(&content) {
+            return map;
+        }
+    }
+    HashMap::new()
+}
+
+pub fn save_github_etag_cache_to(
+    file: &Path,
+    cache: &HashMap<String, GitHubEtagEntry>,
+) -> Result<(), String> {
+    let parent = file
+        .parent()
+        .ok_or_else(|| "Invalid cache path".to_string())?;
+    let _ = fs::create_dir_all(parent);
+
+    let data = serde_json::to_string(cache).map_err(|e| e.to_string())?;
+    let tmp_file = file.with_extension("tmp");
+    fs::write(&tmp_file, &data).map_err(|e| format!("Failed to write ETag tmp file: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        if file.exists() {
+            let _ = fs::remove_file(file);
+        }
+    }
+
+    fs::rename(&tmp_file, file)
+        .map_err(|e| format!("Failed to save ETag cache {}: {}", file.display(), e))?;
+    Ok(())
+}
+
+pub fn load_github_etag_cache() -> HashMap<String, GitHubEtagEntry> {
+    let file = get_app_dir().join("github_etag_cache.json");
+    load_github_etag_cache_from(&file)
+}
+
+pub fn save_github_etag_cache(cache: &HashMap<String, GitHubEtagEntry>) -> Result<(), String> {
+    let file = get_app_dir().join("github_etag_cache.json");
+    save_github_etag_cache_to(&file, cache)
 }
 
 pub fn auto_detect_wow_path() -> Option<String> {

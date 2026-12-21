@@ -6,6 +6,7 @@ use zip::ZipArchive;
 use crate::models::Addon;
 
 pub async fn install_or_update_addon(
+    client: &reqwest::Client,
     addon: &mut Addon,
     wow_path: &str,
     github_token: Option<&str>,
@@ -17,11 +18,8 @@ pub async fn install_or_update_addon(
 
     let addons_dir = get_interface_addons_dir(wow_path)?;
 
-    // Download the zip bytes
-    let client = reqwest::Client::new();
-    let mut req = client
-        .get(download_url)
-        .header("User-Agent", "WoWAddonVault/1.0");
+    // Download the zip bytes using shared HTTP client
+    let mut req = client.get(download_url);
 
     if addon.source == "github" {
         if let Some(token) = github_token {
