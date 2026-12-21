@@ -7,8 +7,8 @@ pub mod state;
 
 use std::sync::Arc;
 use models::{
-    Addon, AddonDetails, AddonVersion, AppUpdateInfo, GitHubRateLimit, ScannedAddon, Settings,
-    WagoSearchResult,
+    Addon, AddonDetails, AddonVersion, AppUpdateInfo, FlavorInfo, GitHubRateLimit, ScannedAddon,
+    Settings, WagoSearchResult,
 };
 use state::AppState;
 
@@ -22,14 +22,23 @@ async fn get_settings(state: tauri::State<'_, Arc<AppState>>) -> Result<Settings
 async fn save_settings(
     state: tauri::State<'_, Arc<AppState>>,
     settings: Settings,
-) -> Result<(), String> {
+) -> Result<Settings, String> {
     let _guard = state.vault_lock.lock().await;
     config::save_settings(&settings)
 }
 
 #[tauri::command]
+async fn get_detected_flavors(
+    state: tauri::State<'_, Arc<AppState>>,
+) -> Result<Vec<FlavorInfo>, String> {
+    let _guard = state.vault_lock.lock().await;
+    let settings = config::load_settings();
+    Ok(config::detect_flavors(&settings))
+}
+
+#[tauri::command]
 fn auto_detect_wow_path() -> Option<String> {
-    config::auto_detect_wow_path()
+    config::auto_detect_wow_root()
 }
 
 #[tauri::command]
@@ -43,7 +52,9 @@ async fn get_github_rate_limit(
 async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>, String> {
     let _guard = state.vault_lock.lock().await;
     let settings = config::load_settings();
-    let addons = config::load_addons();
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    let addons = config::load_addons_for_flavor(active_flavor);
 
     // Auto-migrate legacy ungrouped scan (e.g. if individual DBM-* or LittleWigs_* submodules exist)
     let has_legacy_submodules = addons.iter().any(|a| {
@@ -53,9 +64,9 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
             || a.id.starts_with("local:RaiderIO_DB_")
     });
 
-    if has_legacy_submodules && !settings.wow_path.trim().is_empty() {
+    if has_legacy_submodules && !active_wow_path.trim().is_empty() {
         if let Ok(scanned) =
-            scanner::scan_addons_folder(&settings.wow_path, settings.game_flavor.as_deref())
+            scanner::scan_addons_folder(&active_wow_path, Some(active_flavor))
         {
             let mut manual_addons: Vec<Addon> = addons
                 .into_iter()
@@ -63,7 +74,7 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
                 .collect();
             let converted = scanner::convert_scanned_to_addons(scanned);
             manual_addons.extend(converted);
-            let _ = config::save_addons(&manual_addons);
+            let _ = config::save_addons_for_flavor(active_flavor, &manual_addons);
             return Ok(manual_addons);
         }
     }
@@ -96,7 +107,7 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
     }
 
     if had_duplicates || modified {
-        let _ = config::save_addons(&unique_addons);
+        let _ = config::save_addons_for_flavor(active_flavor, &unique_addons);
     }
 
     Ok(unique_addons)
@@ -105,7 +116,15 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
 #[tauri::command]
 fn scan_disk_addons() -> Result<Vec<ScannedAddon>, String> {
     let settings = config::load_settings();
-    scanner::scan_addons_folder(&settings.wow_path, settings.game_flavor.as_deref())
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    if active_wow_path.trim().is_empty() {
+        return Err(format!(
+            "No WoW directory detected for {}. Configure your WoW Root or flavor override in Settings.",
+            config::flavor_label(Some(active_flavor))
+        ));
+    }
+    scanner::scan_addons_folder(&active_wow_path, Some(active_flavor))
 }
 
 #[tauri::command]
@@ -113,9 +132,11 @@ async fn import_scanned_addons(
     state: tauri::State<'_, Arc<AppState>>,
     scanned: Vec<ScannedAddon>,
 ) -> Result<Vec<Addon>, String> {
-    let settings = {
+    let (settings, active_flavor) = {
         let _guard = state.vault_lock.lock().await;
-        config::load_settings()
+        let s = config::load_settings();
+        let f = config::normalize_flavor_id(s.game_flavor.as_deref());
+        (s, f)
     };
 
     let (_, index) =
@@ -123,7 +144,7 @@ async fn import_scanned_addons(
             .await;
 
     let _guard = state.vault_lock.lock().await;
-    let current_addons = config::load_addons();
+    let current_addons = config::load_addons_for_flavor(active_flavor);
     let converted = scanner::convert_scanned_to_addons_with_catalogue(scanned, Some(&index));
 
     // Preserve existing image_urls from current_addons
@@ -195,7 +216,7 @@ async fn import_scanned_addons(
         }
     }
 
-    config::save_addons(&deduped)?;
+    config::save_addons_for_flavor(active_flavor, &deduped)?;
     Ok(deduped)
 }
 
@@ -210,12 +231,14 @@ async fn browse_addons(
         let _guard = state.vault_lock.lock().await;
         config::load_settings()
     };
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
     sources::browse_addons_combined(
         state.inner(),
         page,
         query,
         category,
         settings.github_token.as_deref(),
+        Some(active_flavor),
     )
     .await
 }
@@ -229,6 +252,8 @@ async fn get_addon_details(
         let _guard = state.vault_lock.lock().await;
         config::load_settings()
     };
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_label = config::flavor_label(Some(active_flavor)).to_string();
     let clean_id = slug_or_id.clone();
 
     // 1. Tukui check
@@ -245,7 +270,7 @@ async fn get_addon_details(
                 screenshots: t.screenshot_url.into_iter().collect(),
                 versions: vec![AddonVersion {
                     version: t.version.clone(),
-                    game_version: "Retail".to_string(),
+                    game_version: active_label.clone(),
                     download_url: t.url.clone(),
                     release_date: t.last_update,
                     changelog: None,
@@ -267,7 +292,7 @@ async fn get_addon_details(
             state.inner(),
             repo,
             settings.github_token.as_deref(),
-            settings.game_flavor.as_deref(),
+            Some(active_flavor),
             None,
         )
         .await
@@ -282,7 +307,7 @@ async fn get_addon_details(
                 screenshots: Vec::new(),
                 versions: vec![AddonVersion {
                     version: gh.version.clone(),
-                    game_version: "Retail".to_string(),
+                    game_version: active_label.clone(),
                     download_url: gh.download_url.clone(),
                     release_date: gh.release_date,
                     changelog: gh.changelog,
@@ -303,10 +328,10 @@ async fn get_addon_details(
         .trim_start_matches("local:")
         .trim_start_matches("github:");
 
-    match sources::fetch_wago_details(state.inner(), slug, settings.game_flavor.as_deref()).await {
+    match sources::fetch_wago_details(state.inner(), slug, Some(active_flavor)).await {
         Ok(details) => Ok(details),
         Err(err) => {
-            let addons = config::load_addons();
+            let addons = config::load_addons_for_flavor(active_flavor);
             if let Some(local) = addons.iter().find(|a| {
                 a.id == clean_id
                     || a.id == format!("local:{}", slug)
@@ -330,7 +355,7 @@ async fn get_addon_details(
                         .map(|v| {
                             vec![AddonVersion {
                                 version: v.clone(),
-                                game_version: "Retail".to_string(),
+                                game_version: active_label.clone(),
                                 download_url: local.download_url.clone().unwrap_or_default(),
                                 release_date: None,
                                 changelog: None,
@@ -359,15 +384,17 @@ async fn add_addon_from_github(
     state: tauri::State<'_, Arc<AppState>>,
     repo: String,
 ) -> Result<Addon, String> {
-    let settings = {
+    let (settings, active_flavor) = {
         let _guard = state.vault_lock.lock().await;
-        config::load_settings()
+        let s = config::load_settings();
+        let f = config::normalize_flavor_id(s.game_flavor.as_deref());
+        (s, f)
     };
     let gh = sources::fetch_github_release(
         state.inner(),
         &repo,
         settings.github_token.as_deref(),
-        settings.game_flavor.as_deref(),
+        Some(active_flavor),
         None,
     )
     .await?;
@@ -393,13 +420,13 @@ async fn add_addon_from_github(
     };
 
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
         addons[idx] = addon.clone();
     } else {
         addons.push(addon.clone());
     }
-    config::save_addons(&addons)?;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
 
     Ok(addon)
 }
@@ -415,21 +442,22 @@ async fn add_addon_from_wago(
     if slug.starts_with("tukui:") {
         return add_addon_from_tukui(state, slug.trim_start_matches("tukui:").to_string()).await;
     }
-    let settings = {
+    let active_flavor = {
         let _guard = state.vault_lock.lock().await;
-        config::load_settings()
+        let s = config::load_settings();
+        config::normalize_flavor_id(s.game_flavor.as_deref())
     };
     let addon =
-        sources::fetch_wago_addon(state.inner(), &slug, settings.game_flavor.as_deref()).await?;
+        sources::fetch_wago_addon(state.inner(), &slug, Some(active_flavor)).await?;
 
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
         addons[idx] = addon.clone();
     } else {
         addons.push(addon.clone());
     }
-    config::save_addons(&addons)?;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
 
     Ok(addon)
 }
@@ -439,6 +467,11 @@ async fn add_addon_from_tukui(
     state: tauri::State<'_, Arc<AppState>>,
     slug: String,
 ) -> Result<Addon, String> {
+    let active_flavor = {
+        let _guard = state.vault_lock.lock().await;
+        let s = config::load_settings();
+        config::normalize_flavor_id(s.game_flavor.as_deref())
+    };
     let t = sources::fetch_tukui_addon(state.inner(), &slug).await?;
     let folders = t.directories.clone().unwrap_or_else(|| vec![t.name.clone()]);
     let addon = Addon {
@@ -462,13 +495,13 @@ async fn add_addon_from_tukui(
     };
 
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
         addons[idx] = addon.clone();
     } else {
         addons.push(addon.clone());
     }
-    config::save_addons(&addons)?;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
 
     Ok(addon)
 }
@@ -480,15 +513,16 @@ async fn link_addon_source(
     source: String,
     target: String,
 ) -> Result<Addon, String> {
-    let (settings, mut item) = {
+    let (settings, active_flavor, mut item) = {
         let _guard = state.vault_lock.lock().await;
         let settings = config::load_settings();
-        let addons = config::load_addons();
+        let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+        let addons = config::load_addons_for_flavor(active_flavor);
         let item = addons
             .into_iter()
             .find(|a| a.id == addon_id)
             .ok_or_else(|| "Addon not found in vault".to_string())?;
-        (settings, item)
+        (settings, active_flavor, item)
     };
 
     let clean_target = target.trim();
@@ -503,7 +537,7 @@ async fn link_addon_source(
             state.inner(),
             &clean_repo,
             settings.github_token.as_deref(),
-            settings.game_flavor.as_deref(),
+            Some(active_flavor),
             item.release_channel.as_deref(),
         )
         .await
@@ -555,7 +589,7 @@ async fn link_addon_source(
             .trim_end_matches('/');
 
         if let Ok(wago) =
-            sources::fetch_wago_addon(state.inner(), slug, settings.game_flavor.as_deref()).await
+            sources::fetch_wago_addon(state.inner(), slug, Some(active_flavor)).await
         {
             item.name = wago.name;
             item.source = "wago".to_string();
@@ -578,10 +612,10 @@ async fn link_addon_source(
     }
 
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
         addons[idx] = item.clone();
-        config::save_addons(&addons)?;
+        config::save_addons_for_flavor(active_flavor, &addons)?;
     }
     Ok(item)
 }
@@ -593,14 +627,19 @@ async fn install_specific_version(
     version: String,
     download_url: String,
 ) -> Result<Addon, String> {
-    let (settings, mut target) = {
+    let (settings, active_flavor, active_wow_path, mut target) = {
         let _guard = state.vault_lock.lock().await;
         let settings = config::load_settings();
-        if settings.wow_path.trim().is_empty() {
-            return Err("Please set your WoW path in Settings before installing.".to_string());
+        let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+        let active_wow_path = config::resolve_active_wow_path(&settings);
+        if active_wow_path.trim().is_empty() {
+            return Err(format!(
+                "No WoW directory configured for {}. Please configure it in Settings before installing.",
+                config::flavor_label(Some(active_flavor))
+            ));
         }
 
-        let addons = config::load_addons();
+        let addons = config::load_addons_for_flavor(active_flavor);
         let target = if let Some(existing) = addons.into_iter().find(|a| a.id == addon_id) {
             existing
         } else {
@@ -625,7 +664,7 @@ async fn install_specific_version(
                 interface_versions: None,
             }
         };
-        (settings, target)
+        (settings, active_flavor, active_wow_path, target)
     };
 
     target.latest_version = Some(version);
@@ -634,20 +673,20 @@ async fn install_specific_version(
     installer::install_or_update_addon(
         &state.http,
         &mut target,
-        &settings.wow_path,
+        &active_wow_path,
         settings.github_token.as_deref(),
-        settings.game_flavor.as_deref(),
+        Some(active_flavor),
     )
     .await?;
 
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
         addons[idx] = target.clone();
     } else {
         addons.push(target.clone());
     }
-    config::save_addons(&addons)?;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
 
     Ok(target)
 }
@@ -746,19 +785,24 @@ async fn install_or_update(
     addon_id: String,
     skip_refresh: Option<bool>,
 ) -> Result<Addon, String> {
-    let (settings, mut target) = {
+    let (settings, active_flavor, active_wow_path, mut target) = {
         let _guard = state.vault_lock.lock().await;
         let settings = config::load_settings();
-        if settings.wow_path.trim().is_empty() {
-            return Err("Please set your WoW path in Settings before installing addons.".to_string());
+        let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+        let active_wow_path = config::resolve_active_wow_path(&settings);
+        if active_wow_path.trim().is_empty() {
+            return Err(format!(
+                "No WoW directory configured for {}. Please set your WoW Root or flavor override in Settings.",
+                config::flavor_label(Some(active_flavor))
+            ));
         }
 
-        let addons = config::load_addons();
+        let addons = config::load_addons_for_flavor(active_flavor);
         let target = addons
             .into_iter()
             .find(|a| a.id == addon_id)
             .ok_or_else(|| "Addon not found in vault".to_string())?;
-        (settings, target)
+        (settings, active_flavor, active_wow_path, target)
     };
 
     let should_refresh = !skip_refresh.unwrap_or(false) || target.download_url.is_none();
@@ -770,7 +814,7 @@ async fn install_or_update(
                     state.inner(),
                     repo,
                     settings.github_token.as_deref(),
-                    settings.game_flavor.as_deref(),
+                    Some(active_flavor),
                     target.release_channel.as_deref(),
                 )
                 .await
@@ -783,7 +827,7 @@ async fn install_or_update(
                         }
                     }
                     Err(err) => {
-                        if target.download_url.is_none() {
+                        if target.download_url.is_none() || err.contains("No compatible") {
                             return Err(format!("Could not fetch GitHub release: {}", err));
                         }
                     }
@@ -797,21 +841,19 @@ async fn install_or_update(
             }
         } else if target.source == "wago" {
             if let Some(slug) = &target.wago_slug {
-                match sources::fetch_wago_addon(state.inner(), slug, settings.game_flavor.as_deref())
-                    .await
-                {
+                match sources::fetch_wago_addon(state.inner(), slug, Some(active_flavor)).await {
                     Ok(updated_wago) => {
                         target.latest_version = updated_wago.latest_version;
                         target.download_url = updated_wago.download_url;
                     }
                     Err(err) => {
-                        if target.download_url.is_none() {
+                        if target.download_url.is_none() || err.contains("No compatible") {
                             target.has_update = false;
                             let _guard = state.vault_lock.lock().await;
-                            let mut addons = config::load_addons();
+                            let mut addons = config::load_addons_for_flavor(active_flavor);
                             if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
                                 addons[idx] = target.clone();
-                                let _ = config::save_addons(&addons);
+                                let _ = config::save_addons_for_flavor(active_flavor, &addons);
                             }
                             return Err(format!("Could not fetch download file from Wago: {}", err));
                         }
@@ -824,10 +866,10 @@ async fn install_or_update(
     if target.download_url.is_none() {
         target.has_update = false;
         let _guard = state.vault_lock.lock().await;
-        let mut addons = config::load_addons();
+        let mut addons = config::load_addons_for_flavor(active_flavor);
         if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
             addons[idx] = target.clone();
-            let _ = config::save_addons(&addons);
+            let _ = config::save_addons_for_flavor(active_flavor, &addons);
         }
         return Err(format!("No downloadable file found for {}", target.name));
     }
@@ -835,19 +877,19 @@ async fn install_or_update(
     installer::install_or_update_addon(
         &state.http,
         &mut target,
-        &settings.wow_path,
+        &active_wow_path,
         settings.github_token.as_deref(),
-        settings.game_flavor.as_deref(),
+        Some(active_flavor),
     )
     .await?;
 
     target.has_update = false;
 
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
         addons[idx] = target.clone();
-        config::save_addons(&addons)?;
+        config::save_addons_for_flavor(active_flavor, &addons)?;
     }
 
     Ok(target)
@@ -857,9 +899,12 @@ async fn install_or_update(
 async fn check_all_updates(
     state: tauri::State<'_, Arc<AppState>>,
 ) -> Result<Vec<Addon>, String> {
-    let (settings, addons) = {
+    let (settings, active_flavor, addons) = {
         let _guard = state.vault_lock.lock().await;
-        (config::load_settings(), config::load_addons())
+        let s = config::load_settings();
+        let f = config::normalize_flavor_id(s.game_flavor.as_deref());
+        let list = config::load_addons_for_flavor(f);
+        (s, f, list)
     };
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
@@ -869,7 +914,7 @@ async fn check_all_updates(
         let sem = semaphore.clone();
         let app_state = state.inner().clone();
         let token = settings.github_token.clone();
-        let flavor = settings.game_flavor.clone();
+        let flavor = active_flavor.to_string();
 
         join_set.spawn(async move {
             let _permit = sem.acquire().await;
@@ -885,7 +930,7 @@ async fn check_all_updates(
                         &app_state,
                         repo,
                         token.as_deref(),
-                        flavor.as_deref(),
+                        Some(flavor.as_str()),
                         addon.release_channel.as_deref(),
                     )
                     .await
@@ -914,7 +959,7 @@ async fn check_all_updates(
             } else if addon.source == "wago" {
                 if let Some(slug) = &addon.wago_slug {
                     if let Ok(wago_addon) =
-                        sources::fetch_wago_addon(&app_state, slug, flavor.as_deref()).await
+                        sources::fetch_wago_addon(&app_state, slug, Some(flavor.as_str())).await
                     {
                         let has_new = is_version_newer(
                             addon.installed_version.as_deref(),
@@ -948,7 +993,7 @@ async fn check_all_updates(
     let final_addons: Vec<Addon> = indexed_addons.into_iter().map(|(_, a)| a).collect();
 
     let _guard = state.vault_lock.lock().await;
-    config::save_addons(&final_addons)?;
+    config::save_addons_for_flavor(active_flavor, &final_addons)?;
     Ok(final_addons)
 }
 
@@ -959,15 +1004,17 @@ async fn delete_addon(
 ) -> Result<(), String> {
     let _guard = state.vault_lock.lock().await;
     let settings = config::load_settings();
-    let mut addons = config::load_addons();
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    let mut addons = config::load_addons_for_flavor(active_flavor);
 
     if let Some(idx) = addons.iter().position(|a| a.id == addon_id) {
         let addon = &addons[idx];
-        if !settings.wow_path.trim().is_empty() {
-            let _ = installer::delete_addon_files(addon, &settings.wow_path);
+        if !active_wow_path.trim().is_empty() {
+            let _ = installer::delete_addon_files(addon, &active_wow_path);
         }
         addons.remove(idx);
-        config::save_addons(&addons)?;
+        config::save_addons_for_flavor(active_flavor, &addons)?;
     }
 
     Ok(())
@@ -976,11 +1023,12 @@ async fn delete_addon(
 #[tauri::command]
 fn open_addons_folder() -> Result<(), String> {
     let settings = config::load_settings();
-    if settings.wow_path.trim().is_empty() {
-        return Err("WoW path is not configured.".to_string());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    if active_wow_path.trim().is_empty() {
+        return Err("WoW path is not configured for the active flavor.".to_string());
     }
 
-    let p = std::path::Path::new(&settings.wow_path);
+    let p = std::path::Path::new(&active_wow_path);
     let target = if p.ends_with("AddOns") {
         p.to_path_buf()
     } else {
@@ -1001,17 +1049,19 @@ fn open_addons_folder() -> Result<(), String> {
 #[tauri::command]
 fn open_addon_folder(addon_id: String) -> Result<(), String> {
     let settings = config::load_settings();
-    if settings.wow_path.trim().is_empty() {
-        return Err("WoW path is not configured.".to_string());
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    if active_wow_path.trim().is_empty() {
+        return Err("WoW path is not configured for the active flavor.".to_string());
     }
 
-    let addons = config::load_addons();
+    let addons = config::load_addons_for_flavor(active_flavor);
     let addon = addons
         .iter()
         .find(|a| a.id == addon_id)
         .ok_or_else(|| "Addon not found.".to_string())?;
 
-    let p = std::path::Path::new(&settings.wow_path);
+    let p = std::path::Path::new(&active_wow_path);
     let base_dir = if p.ends_with("AddOns") {
         p.to_path_buf()
     } else {
@@ -1043,17 +1093,19 @@ fn open_addon_folder(addon_id: String) -> Result<(), String> {
 #[tauri::command]
 fn delete_addon_saved_variables(addon_id: String) -> Result<u32, String> {
     let settings = config::load_settings();
-    if settings.wow_path.trim().is_empty() {
-        return Err("WoW path is not configured.".to_string());
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let active_wow_path = config::resolve_active_wow_path(&settings);
+    if active_wow_path.trim().is_empty() {
+        return Err("WoW path is not configured for the active flavor.".to_string());
     }
 
-    let addons = config::load_addons();
+    let addons = config::load_addons_for_flavor(active_flavor);
     let addon = addons
         .iter()
         .find(|a| a.id == addon_id)
         .ok_or_else(|| "Addon not found.".to_string())?;
 
-    let wtf_dir = std::path::Path::new(&settings.wow_path).join("WTF");
+    let wtf_dir = std::path::Path::new(&active_wow_path).join("WTF");
     if !wtf_dir.exists() {
         return Ok(0);
     }
@@ -1110,7 +1162,9 @@ async fn toggle_addon_ignore(
     ignore: bool,
 ) -> Result<Addon, String> {
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let settings = config::load_settings();
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     let idx = addons
         .iter()
         .position(|a| a.id == addon_id)
@@ -1120,7 +1174,7 @@ async fn toggle_addon_ignore(
     if ignore {
         addons[idx].has_update = false;
     }
-    config::save_addons(&addons)?;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
     Ok(addons[idx].clone())
 }
 
@@ -1131,14 +1185,16 @@ async fn set_addon_release_channel(
     channel: String,
 ) -> Result<Addon, String> {
     let _guard = state.vault_lock.lock().await;
-    let mut addons = config::load_addons();
+    let settings = config::load_settings();
+    let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
+    let mut addons = config::load_addons_for_flavor(active_flavor);
     let idx = addons
         .iter()
         .position(|a| a.id == addon_id)
         .ok_or_else(|| "Addon not found.".to_string())?;
 
     addons[idx].release_channel = Some(channel);
-    config::save_addons(&addons)?;
+    config::save_addons_for_flavor(active_flavor, &addons)?;
     Ok(addons[idx].clone())
 }
 
@@ -1332,6 +1388,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            get_detected_flavors,
             auto_detect_wow_path,
             get_github_rate_limit,
             get_addons,
@@ -1865,5 +1922,212 @@ mod tests {
         assert!(standalone.wago_slug.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_legacy_migration_to_per_flavor_vault_and_wow_root() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_migrate_{}", std::process::id()));
+        let app_dir = tmp.join("app_data");
+        let wow_root = tmp.join("World of Warcraft");
+        let retail_dir = wow_root.join("_retail_");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&retail_dir).unwrap();
+
+        // Write legacy settings.json with only `wow_path` and legacy `game_flavor: "all"`
+        let legacy_settings = serde_json::json!({
+            "wow_path": retail_dir.to_string_lossy(),
+            "github_token": null,
+            "details_view_mode": "full",
+            "game_flavor": "all"
+        });
+        std::fs::write(
+            app_dir.join("settings.json"),
+            serde_json::to_string_pretty(&legacy_settings).unwrap(),
+        )
+        .unwrap();
+
+        // Write legacy addons.json
+        let legacy_addons = vec![Addon {
+            id: "github:WeakAuras/WeakAuras2".to_string(),
+            name: "WeakAuras".to_string(),
+            author: "WeakAuras Team".to_string(),
+            source: "github".to_string(),
+            repo: Some("WeakAuras/WeakAuras2".to_string()),
+            wago_slug: None,
+            installed_version: Some("5.19.0".to_string()),
+            latest_version: Some("5.19.0".to_string()),
+            has_update: false,
+            folders: vec!["WeakAuras".to_string()],
+            download_url: None,
+            summary: None,
+            image_url: None,
+            updated_at: None,
+            ignored: None,
+            release_channel: None,
+            interface_versions: None,
+        }];
+        std::fs::write(
+            app_dir.join("addons.json"),
+            serde_json::to_string_pretty(&legacy_addons).unwrap(),
+        )
+        .unwrap();
+
+        // First load performs migration
+        let loaded = config::load_settings_in(&app_dir);
+        assert_eq!(loaded.game_flavor.as_deref(), Some("retail"));
+        assert_eq!(
+            loaded.wow_root_path.as_deref(),
+            Some(wow_root.to_string_lossy().as_ref())
+        );
+        assert!(app_dir.join("addons_retail.json").exists());
+        assert!(app_dir.join("addons.json.legacy_backup").exists());
+
+        let migrated_addons = config::load_addons_for_flavor_in(&app_dir, "retail");
+        assert_eq!(migrated_addons.len(), 1);
+        assert_eq!(migrated_addons[0].id, "github:WeakAuras/WeakAuras2");
+
+        // Second load is idempotent
+        let loaded_again = config::load_settings_in(&app_dir);
+        assert_eq!(loaded_again.wow_root_path, loaded.wow_root_path);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_multi_flavor_detection_and_override() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_flavors_{}", std::process::id()));
+        let wow_root = tmp.join("World of Warcraft");
+        let custom_forever = tmp.join("CustomForeverClient");
+        std::fs::create_dir_all(wow_root.join("_retail_")).unwrap();
+        std::fs::create_dir_all(wow_root.join("_classic_era_")).unwrap();
+        std::fs::create_dir_all(wow_root.join("_classic_")).unwrap();
+        std::fs::create_dir_all(&custom_forever).unwrap();
+
+        let mut settings = Settings::default();
+        settings.wow_root_path = Some(wow_root.to_string_lossy().to_string());
+        settings.flavor_paths.insert(
+            "forever".to_string(),
+            custom_forever.to_string_lossy().to_string(),
+        );
+
+        let detected = config::detect_flavors(&settings);
+        assert_eq!(detected.len(), 4);
+
+        let retail = detected.iter().find(|f| f.id == "retail").unwrap();
+        assert!(retail.detected);
+        assert!(!retail.is_override);
+
+        let forever = detected.iter().find(|f| f.id == "forever").unwrap();
+        assert!(forever.detected);
+        assert!(forever.is_override);
+        assert_eq!(
+            forever.resolved_path.as_deref(),
+            Some(custom_forever.to_string_lossy().as_ref())
+        );
+
+        let classic_era = detected.iter().find(|f| f.id == "classic_era").unwrap();
+        assert!(classic_era.detected);
+
+        let classic = detected.iter().find(|f| f.id == "classic").unwrap();
+        assert!(classic.detected);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_per_flavor_vault_isolation() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_iso_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let retail_addon = Addon {
+            id: "github:owner/retail-only".to_string(),
+            name: "RetailOnly".to_string(),
+            author: "Dev".to_string(),
+            source: "github".to_string(),
+            repo: Some("owner/retail-only".to_string()),
+            wago_slug: None,
+            installed_version: Some("1.0".to_string()),
+            latest_version: Some("1.0".to_string()),
+            has_update: false,
+            folders: vec!["RetailOnly".to_string()],
+            download_url: None,
+            summary: None,
+            image_url: None,
+            updated_at: None,
+            ignored: None,
+            release_channel: None,
+            interface_versions: Some(vec!["110105".to_string()]),
+        };
+
+        let forever_addon = Addon {
+            id: "github:owner/forever-only".to_string(),
+            name: "ForeverOnly".to_string(),
+            author: "Dev".to_string(),
+            source: "github".to_string(),
+            repo: Some("owner/forever-only".to_string()),
+            wago_slug: None,
+            installed_version: Some("1.60".to_string()),
+            latest_version: Some("1.60".to_string()),
+            has_update: false,
+            folders: vec!["ForeverOnly".to_string()],
+            download_url: None,
+            summary: None,
+            image_url: None,
+            updated_at: None,
+            ignored: None,
+            release_channel: None,
+            interface_versions: Some(vec!["16001".to_string()]),
+        };
+
+        config::save_addons_for_flavor_in(&tmp, "retail", &[retail_addon]).unwrap();
+        config::save_addons_for_flavor_in(&tmp, "forever", &[forever_addon]).unwrap();
+
+        let retail_loaded = config::load_addons_for_flavor_in(&tmp, "retail");
+        let forever_loaded = config::load_addons_for_flavor_in(&tmp, "forever");
+        let classic_loaded = config::load_addons_for_flavor_in(&tmp, "classic_era");
+
+        assert_eq!(retail_loaded.len(), 1);
+        assert_eq!(retail_loaded[0].name, "RetailOnly");
+        assert_eq!(forever_loaded.len(), 1);
+        assert_eq!(forever_loaded[0].name, "ForeverOnly");
+        assert!(classic_loaded.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_catalogue_flavors_wowi_and_strict_flavor_rejection() {
+        let csv_data = "id,name,full_name,url,description,last_updated,flavors,curse_id,wago_id,wowi_id,has_release_json,last_seen\n\
+144394027,HandyNotes_MoleMachine,AcidWeb/HandyNotes_MoleMachine,https://github.com/AcidWeb/HandyNotes_MoleMachine,Display mole machines,2026-04-22,\"mainline,forever\",,baNDD4No,24766,True,2026-09-18\n\
+78367104,Decursive,2072/Decursive,https://github.com/2072/Decursive,Decursive addon,2026-09-07,mainline,2154,,,False,2026-09-18";
+
+        let entries = sources::parse_catalogue_csv(csv_data);
+        assert_eq!(entries.len(), 2);
+
+        assert_eq!(entries[0].flavors, vec!["mainline", "forever"]);
+        assert_eq!(entries[0].wowi_id.as_deref(), Some("24766"));
+        assert!(entries[0].has_release_json);
+        assert!(sources::catalogue_entry_supports_flavor(&entries[0], "forever"));
+        assert!(sources::catalogue_entry_supports_flavor(&entries[0], "retail"));
+
+        assert_eq!(entries[1].flavors, vec!["mainline"]);
+        assert!(!entries[1].has_release_json);
+        assert!(!sources::catalogue_entry_supports_flavor(&entries[1], "forever"));
+
+        // Strict release.json check: Retail-only release MUST reject WoW Forever instead of falling back
+        let retail_only_meta = serde_json::json!({
+            "releases": [
+                {
+                    "filename": "MyAddon-v1.0.zip",
+                    "nolib": false,
+                    "metadata": [{ "flavor": "mainline", "interface": 110105 }]
+                }
+            ]
+        });
+        let zip_assets = vec![("myaddon-v1.0.zip".to_string(), "https://dl/retail.zip".to_string())];
+
+        let err = sources::match_release_json_asset_strict(&retail_only_meta, &zip_assets, "forever");
+        assert!(err.is_err());
+        assert!(err.unwrap_err().contains("No compatible WoW Forever build"));
     }
 }

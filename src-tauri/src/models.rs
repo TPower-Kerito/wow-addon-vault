@@ -1,11 +1,17 @@
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
     pub wow_path: String,
+    #[serde(default)]
+    pub wow_root_path: Option<String>,
+    #[serde(default)]
+    pub flavor_paths: HashMap<String, String>,
     pub github_token: Option<String>,
     pub details_view_mode: Option<String>, // "full" or "drawer"
-    pub game_flavor: Option<String>,       // "retail", "forever", or "all"
+    pub game_flavor: Option<String>,       // "retail", "forever", "classic_era", "classic"
     #[serde(default)]
     pub auto_update_addons: Option<bool>,
 }
@@ -14,12 +20,26 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             wow_path: String::new(),
+            wow_root_path: None,
+            flavor_paths: HashMap::new(),
             github_token: None,
             details_view_mode: Some("full".to_string()),
             game_flavor: Some("retail".to_string()),
             auto_update_addons: Some(false),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlavorInfo {
+    pub id: String,
+    pub label: String,
+    pub folder_name: String,
+    pub version_hint: String,
+    pub resolved_path: Option<String>,
+    pub addons_path: Option<String>,
+    pub detected: bool,
+    pub is_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +139,12 @@ pub struct CatalogueEntry {
     pub description: Option<String>,
     pub curse_id: Option<String>,
     pub wago_id: Option<String>,
+    #[serde(default)]
+    pub flavors: Vec<String>,
+    #[serde(default)]
+    pub wowi_id: Option<String>,
+    #[serde(default)]
+    pub has_release_json: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

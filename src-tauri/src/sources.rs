@@ -229,18 +229,39 @@ pub fn select_release_for_channel<'a>(
 }
 
 /// Resolves the best `.zip` download URL from BigWigs Packager `release.json` metadata.
-pub fn match_release_json_asset(
+/// Returns `Ok(Some(url))` if matched, `Ok(None)` if `release.json` had no flavor metadata,
+/// or `Err(msg)` if `release.json` explicitly lists releases for other flavors and none for `game_flavor`.
+pub fn match_release_json_asset_strict(
     release_meta: &Value,
     zip_assets: &[(String, String)],
     game_flavor: &str,
-) -> Option<String> {
-    let releases = release_meta["releases"].as_array()?;
-    let target_flavors: &[&str] = match game_flavor {
+) -> Result<Option<String>, String> {
+    let releases = match release_meta["releases"].as_array() {
+        Some(r) if !r.is_empty() => r,
+        _ => return Ok(None),
+    };
+
+    let norm_flavor = crate::config::normalize_flavor_id(Some(game_flavor));
+    let target_flavors: &[&str] = match norm_flavor {
         "forever" => &["forever"],
-        "classic_era" | "vanilla" => &["classic", "vanilla"],
-        "classic" => &["classic", "mists", "cata", "wrath", "bcc", "tbc"],
+        "classic_era" => &["classic", "vanilla"],
+        "classic" => &["mists", "cata", "wrath", "bcc", "tbc", "classic"],
         _ => &["mainline", "retail"],
     };
+
+    let mut available_flavors: Vec<String> = Vec::new();
+    for rel in releases {
+        if let Some(metas) = rel["metadata"].as_array() {
+            for m in metas {
+                if let Some(fl) = m["flavor"].as_str() {
+                    let fl_low = fl.to_lowercase();
+                    if !available_flavors.contains(&fl_low) {
+                        available_flavors.push(fl_low);
+                    }
+                }
+            }
+        }
+    }
 
     // Prefer non-nolib builds first, then allow nolib if that's all that matches
     for allow_nolib in [false, true] {
@@ -267,13 +288,52 @@ pub fn match_release_json_asset(
 
             if matches_flavor {
                 if let Some((_, url)) = zip_assets.iter().find(|(name, _)| *name == filename) {
-                    return Some(url.clone());
+                    return Ok(Some(url.clone()));
                 }
             }
         }
     }
 
-    None
+    if !available_flavors.is_empty() {
+        return Err(format!(
+            "No compatible {} build found in this release (available flavors: {}).",
+            crate::config::flavor_label(Some(norm_flavor)),
+            available_flavors.join(", ")
+        ));
+    }
+
+    Ok(None)
+}
+
+pub fn match_release_json_asset(
+    release_meta: &Value,
+    zip_assets: &[(String, String)],
+    game_flavor: &str,
+) -> Option<String> {
+    match_release_json_asset_strict(release_meta, zip_assets, game_flavor)
+        .ok()
+        .flatten()
+}
+
+fn asset_has_explicit_other_flavor_tag(name: &str, norm_flavor: &str) -> bool {
+    let is_retail_tagged = name.contains("retail") || name.contains("mainline");
+    let is_forever_tagged = name.contains("forever");
+    let is_classic_era_tagged = name.contains("vanilla") || name.contains("era");
+    let is_classic_prog_tagged = name.contains("cata")
+        || name.contains("mists")
+        || name.contains("mop")
+        || name.contains("wotlk")
+        || name.contains("wrath")
+        || name.contains("bcc")
+        || name.contains("tbc");
+    let is_classic_generic = name.contains("classic");
+
+    match norm_flavor {
+        "forever" => is_retail_tagged || is_classic_era_tagged || is_classic_prog_tagged || is_classic_generic,
+        "classic_era" => is_retail_tagged || is_forever_tagged || is_classic_prog_tagged,
+        "classic" => is_retail_tagged || is_forever_tagged || is_classic_era_tagged,
+        _ => is_forever_tagged || is_classic_era_tagged || is_classic_prog_tagged || is_classic_generic,
+    }
 }
 
 async fn resolve_github_release_download_url(
@@ -281,8 +341,8 @@ async fn resolve_github_release_download_url(
     rel_json: &Value,
     game_flavor: Option<&str>,
     token: Option<&str>,
-) -> Option<String> {
-    let flavor = game_flavor.unwrap_or("retail").to_lowercase();
+) -> Result<String, String> {
+    let norm_flavor = crate::config::normalize_flavor_id(game_flavor);
     let mut download_url = None;
 
     if let Some(assets) = rel_json["assets"].as_array() {
@@ -299,7 +359,7 @@ async fn resolve_github_release_download_url(
             })
             .collect();
 
-        // 1. Prefer BigWigs Packager `release.json` when attached
+        // 1. Prefer BigWigs Packager `release.json` when attached (strict flavor enforcement)
         if !zip_assets.is_empty() {
             if let Some(rj_url) = assets.iter().find_map(|asset| {
                 let name = asset["name"].as_str()?;
@@ -313,61 +373,71 @@ async fn resolve_github_release_download_url(
                 if let Ok(resp) = state.http.get(rj_url).headers(headers).send().await {
                     if resp.status().is_success() {
                         if let Ok(meta_json) = resp.json::<Value>().await {
-                            download_url = match_release_json_asset(&meta_json, &zip_assets, &flavor);
+                            if let Some(url) =
+                                match_release_json_asset_strict(&meta_json, &zip_assets, norm_flavor)?
+                            {
+                                download_url = Some(url);
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 2. Fallback to filename heuristics
+        // 2. Fallback to filename heuristics with strict cross-flavor protection
         if download_url.is_none() && !zip_assets.is_empty() {
-            if flavor == "forever" {
+            if norm_flavor == "forever" {
                 if let Some((_, url)) = zip_assets
                     .iter()
                     .find(|(name, _)| name.contains("forever"))
                 {
                     download_url = Some(url.clone());
                 }
-            } else if flavor == "classic" || flavor == "classic_era" {
+            } else if norm_flavor == "classic_era" {
                 if let Some((_, url)) = zip_assets.iter().find(|(name, _)| {
-                    name.contains("classic")
-                        || name.contains("era")
-                        || name.contains("vanilla")
-                        || name.contains("mists")
+                    name.contains("vanilla") || name.contains("era") || name.contains("classic")
+                }) {
+                    download_url = Some(url.clone());
+                }
+            } else if norm_flavor == "classic" {
+                if let Some((_, url)) = zip_assets.iter().find(|(name, _)| {
+                    name.contains("mists")
+                        || name.contains("mop")
                         || name.contains("cata")
+                        || name.contains("classic")
                 }) {
                     download_url = Some(url.clone());
                 }
             } else {
-                // Retail: Prefer asset containing "retail"/"mainline" or WITHOUT classic/era/forever tags
                 if let Some((_, url)) = zip_assets
                     .iter()
                     .find(|(name, _)| name.contains("retail") || name.contains("mainline"))
                 {
                     download_url = Some(url.clone());
-                } else if let Some((_, url)) = zip_assets.iter().find(|(name, _)| {
-                    !name.contains("classic")
-                        && !name.contains("era")
-                        && !name.contains("forever")
-                        && !name.contains("bcc")
-                        && !name.contains("tbc")
-                        && !name.contains("cata")
-                        && !name.contains("wotlk")
-                        && !name.contains("mists")
-                        && !name.contains("vanilla")
-                }) {
-                    download_url = Some(url.clone());
                 }
             }
 
+            // Allow an untagged/universal zip (no flavor keywords at all),
+            // but NEVER silently install an asset explicitly tagged for another flavor.
             if download_url.is_none() {
-                download_url = Some(zip_assets[0].1.clone());
+                if let Some((_, url)) = zip_assets
+                    .iter()
+                    .find(|(name, _)| !asset_has_explicit_other_flavor_tag(name, norm_flavor))
+                {
+                    download_url = Some(url.clone());
+                } else {
+                    return Err(format!(
+                        "No compatible {} .zip asset found in this GitHub release (only other game flavors are attached).",
+                        crate::config::flavor_label(Some(norm_flavor))
+                    ));
+                }
             }
         }
     }
 
-    download_url.or_else(|| rel_json["zipball_url"].as_str().map(|s| s.to_string()))
+    download_url
+        .or_else(|| rel_json["zipball_url"].as_str().map(|s| s.to_string()))
+        .ok_or_else(|| "Could not find a downloadable zip asset in this release".to_string())
 }
 
 async fn fetch_github_default_branch_fallback(
@@ -483,9 +553,7 @@ pub async fn fetch_github_release(
             .unwrap_or("latest")
             .to_string();
         let download_url =
-            resolve_github_release_download_url(state, &rel_json, game_flavor, token)
-                .await
-                .ok_or_else(|| "Could not find a downloadable zip asset in this release".to_string())?;
+            resolve_github_release_download_url(state, &rel_json, game_flavor, token).await?;
         let release_date = rel_json["published_at"]
             .as_str()
             .map(|s| s.split('T').next().unwrap_or(s).to_string());
@@ -545,9 +613,7 @@ pub async fn fetch_github_update(
             .unwrap_or("latest")
             .to_string();
         let download_url =
-            resolve_github_release_download_url(state, &rel_json, game_flavor, token)
-                .await
-                .ok_or_else(|| "Could not find a downloadable zip asset in this release".to_string())?;
+            resolve_github_release_download_url(state, &rel_json, game_flavor, token).await?;
         let release_date = rel_json["published_at"]
             .as_str()
             .map(|s| s.split('T').next().unwrap_or(s).to_string());
@@ -580,6 +646,13 @@ pub async fn fetch_wago_addon(
         .trim_end_matches('/');
 
     let details = fetch_wago_details(state, slug, game_flavor).await?;
+    if details.download_url.is_none() {
+        return Err(format!(
+            "No compatible {} build is available on Wago for '{}'.",
+            crate::config::flavor_label(game_flavor),
+            details.name
+        ));
+    }
 
     Ok(Addon {
         id: format!("wago:{}", slug),
@@ -704,8 +777,22 @@ pub fn parse_catalogue_csv(content: &str) -> Vec<CatalogueEntry> {
             let full_name = row.get(2).cloned().unwrap_or_default();
             let url = row.get(3).cloned().unwrap_or_default();
             let description = row.get(4).filter(|s| !s.is_empty()).cloned();
+            let flavors: Vec<String> = row
+                .get(6)
+                .map(|raw| {
+                    raw.split(|c: char| c == ',' || c == ';' || c == '|' || c.is_whitespace())
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let curse_id = row.get(7).filter(|s| !s.is_empty() && s.as_str() != "0").cloned();
             let wago_id = row.get(8).filter(|s| !s.is_empty() && s.as_str() != "0").cloned();
+            let wowi_id = row.get(9).filter(|s| !s.is_empty() && s.as_str() != "0").cloned();
+            let has_release_json = row
+                .get(10)
+                .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+                .unwrap_or(false);
 
             if !full_name.is_empty() && !name.is_empty() {
                 entries.push(CatalogueEntry {
@@ -715,11 +802,31 @@ pub fn parse_catalogue_csv(content: &str) -> Vec<CatalogueEntry> {
                     description,
                     curse_id,
                     wago_id,
+                    flavors,
+                    wowi_id,
+                    has_release_json,
                 });
             }
         }
     }
     entries
+}
+
+pub fn catalogue_entry_supports_flavor(entry: &CatalogueEntry, game_flavor: &str) -> bool {
+    if entry.flavors.is_empty() {
+        return true;
+    }
+    let norm = crate::config::normalize_flavor_id(Some(game_flavor));
+    let targets: &[&str] = match norm {
+        "forever" => &["forever"],
+        "classic_era" => &["classic", "vanilla", "classic_era"],
+        "classic" => &["mists", "cata", "wrath", "bcc", "tbc", "classic"],
+        _ => &["mainline", "retail"],
+    };
+    entry
+        .flavors
+        .iter()
+        .any(|fl| targets.contains(&fl.as_str()))
 }
 
 pub async fn get_addon_catalogue_with_index(
@@ -1028,9 +1135,11 @@ pub async fn browse_addons_combined(
     query: Option<String>,
     category: Option<String>,
     github_token: Option<&str>,
+    game_flavor: Option<&str>,
 ) -> Result<Vec<WagoSearchResult>, String> {
     let mut combined: Vec<WagoSearchResult> = Vec::new();
     let q_str = query.as_deref().unwrap_or("").trim().to_lowercase();
+    let active_flavor = crate::config::normalize_flavor_id(game_flavor);
 
     // 1. Check Tukui for matches (uses 15-min in-memory cache)
     if page == 1 {
@@ -1056,28 +1165,32 @@ pub async fn browse_addons_combined(
         }
     }
 
-    // 2. Search GitHub Catalogue (uses 1-hour in-memory cache)
+    // 2. Search GitHub Catalogue (flavor-aware prioritization)
     let catalogue = get_addon_catalogue(state, github_token).await;
     if !q_str.is_empty() {
-        let mut cat_matches = 0;
+        let mut flavor_matches: Vec<&CatalogueEntry> = Vec::new();
+        let mut other_matches: Vec<&CatalogueEntry> = Vec::new();
         for c in &catalogue {
             if c.name.to_lowercase().contains(&q_str)
                 || c.description.as_deref().unwrap_or("").to_lowercase().contains(&q_str)
             {
-                combined.push(WagoSearchResult {
-                    name: c.name.clone(),
-                    summary: c.description.clone().unwrap_or_else(|| format!("Open source addon on GitHub: {}", c.full_name)),
-                    slug: format!("github:{}", c.full_name),
-                    author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
-                    image_url: None,
-                    downloads: Some("GitHub".to_string()),
-                    updated_at: None,
-                });
-                cat_matches += 1;
-                if cat_matches >= 15 {
-                    break;
+                if catalogue_entry_supports_flavor(c, active_flavor) {
+                    flavor_matches.push(c);
+                } else {
+                    other_matches.push(c);
                 }
             }
+        }
+        for c in flavor_matches.into_iter().chain(other_matches).take(15) {
+            combined.push(WagoSearchResult {
+                name: c.name.clone(),
+                summary: c.description.clone().unwrap_or_else(|| format!("Open source addon on GitHub: {}", c.full_name)),
+                slug: format!("github:{}", c.full_name),
+                author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
+                image_url: None,
+                downloads: Some("GitHub".to_string()),
+                updated_at: None,
+            });
         }
     }
 
@@ -1217,22 +1330,30 @@ pub async fn fetch_wago_details(
                             s.split('T').next().unwrap_or(s).to_string()
                         });
 
-                        // Detect game version compatibility
+                        // Detect game version compatibility across all 4 supported flavors
                         let mut game_version = "Retail".to_string();
-                        if let Some(forever_patches) = r["supported_forever_patches"].as_array() {
-                            if !forever_patches.is_empty() {
-                                game_version = "WoW Forever".to_string();
-                            }
-                        }
-                        if let Some(classic_patches) = r["supported_classic_patches"].as_array() {
-                            if !classic_patches.is_empty() && game_version == "Retail" {
-                                game_version = "Classic".to_string();
-                            }
+                        let has_nonempty = |key: &str| -> bool {
+                            r[key].as_array().map_or(false, |a| !a.is_empty())
+                        };
+                        if has_nonempty("supported_forever_patches") {
+                            game_version = "WoW Forever".to_string();
+                        } else if has_nonempty("supported_mop_patches")
+                            || has_nonempty("supported_cata_patches")
+                            || has_nonempty("supported_wotlk_patches")
+                            || has_nonempty("supported_bc_patches")
+                        {
+                            game_version = "Classic Progression".to_string();
+                        } else if has_nonempty("supported_classic_patches") {
+                            game_version = "Classic Era".to_string();
                         }
 
-                        let is_flavor_match = match flavor.as_str() {
-                            "classic" => game_version == "Classic",
+                        let norm_flavor = crate::config::normalize_flavor_id(Some(&flavor));
+                        let is_flavor_match = match norm_flavor {
                             "forever" => game_version == "WoW Forever",
+                            "classic_era" => game_version == "Classic Era",
+                            "classic" => {
+                                game_version == "Classic Progression" || game_version == "Classic Era"
+                            }
                             _ => game_version == "Retail",
                         };
 
@@ -1255,22 +1376,21 @@ pub async fn fetch_wago_details(
         }
     }
 
-    // If no release matched flavor, default to first release if available
-    if primary_download_url.is_none() && !versions.is_empty() {
-        primary_download_url = Some(versions[0].download_url.clone());
-        latest_version_str = Some(versions[0].version.clone());
-    }
+    // Strict flavor safety: do NOT silently fall back to Retail when another flavor was requested.
 
-    // Fallback if /versions had no items: use recent_releases
+    // Fallback if /versions had no items: use recent_releases for the EXACT active flavor only
     if versions.is_empty() {
         let releases = &metadata_obj["recent_releases"];
-        let flavor_key = match flavor.as_str() {
-            "classic" => "classic",
-            "forever" => "forever",
-            _ => "retail",
+        let norm_flavor = crate::config::normalize_flavor_id(Some(&flavor));
+        let target_rel = match norm_flavor {
+            "forever" => releases.get("forever"),
+            "classic_era" => releases.get("classic"),
+            "classic" => releases
+                .get("mop")
+                .or_else(|| releases.get("cata"))
+                .or_else(|| releases.get("classic")),
+            _ => releases.get("retail"),
         };
-
-        let target_rel = releases.get(flavor_key).or_else(|| releases.get("retail"));
         if let Some(rel) = target_rel {
             if rel.is_object() {
                 let label = rel["label"].as_str().unwrap_or("latest").to_string();
@@ -1278,14 +1398,9 @@ pub async fn fetch_wago_details(
                 if !dlink.is_empty() {
                     primary_download_url = Some(dlink.clone());
                     latest_version_str = Some(label.clone());
-                    let g_ver = match flavor_key {
-                        "classic" => "Classic",
-                        "forever" => "WoW Forever",
-                        _ => "Retail",
-                    };
                     versions.push(AddonVersion {
                         version: label,
-                        game_version: g_ver.to_string(),
+                        game_version: crate::config::flavor_label(Some(norm_flavor)).to_string(),
                         download_url: dlink,
                         release_date: metadata_obj["last_update"].as_str().map(|s| s.to_string()),
                         changelog: rel["changelog"].as_str().map(|s| s.to_string()),

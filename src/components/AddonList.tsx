@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import type { Addon } from '../types';
+import type { Addon, GameFlavor } from '../types';
 import {
   Search,
   CheckCircle2,
@@ -31,6 +31,7 @@ type SortOrder = 'asc' | 'desc';
 
 interface Props {
   addons: Addon[];
+  gameFlavor: GameFlavor;
   installingId: string | null;
   onInstallOrUpdate: (id: string) => void;
   onDelete: (id: string) => void;
@@ -46,6 +47,7 @@ interface Props {
 
 export const AddonList: React.FC<Props> = ({
   addons,
+  gameFlavor,
   installingId,
   onInstallOrUpdate,
   onDelete,
@@ -194,6 +196,36 @@ export const AddonList: React.FC<Props> = ({
       y: e.clientY,
       addon,
     });
+  };
+
+  // Helper for rendering `.toc` Interface Compatibility Badge
+  const renderInterfaceBadge = (addon: Addon) => {
+    const ifaces = addon.interface_versions;
+    if (!ifaces || ifaces.length === 0) return null;
+
+    const isCompatible = ifaces.some((iv) => {
+      const n = parseInt(iv, 10);
+      if (Number.isNaN(n)) return false;
+      if (gameFlavor === 'retail') return n >= 110000 && n < 130000;
+      if (gameFlavor === 'forever') return n >= 16000 && n < 17000;
+      if (gameFlavor === 'classic_era') return n >= 11500 && n < 11600;
+      if (gameFlavor === 'classic') return (n >= 40400 && n < 40500) || (n >= 50500 && n < 50600);
+      return false;
+    });
+
+    const primary = ifaces[ifaces.length - 1];
+    return (
+      <span
+        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border ${
+          isCompatible
+            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+            : 'bg-amber-500/10 text-amber-400 border-amber-500/25'
+        }`}
+        title={`TOC Interface: ${ifaces.join(', ')} (${isCompatible ? 'Compatible' : 'Check flavor compatibility'})`}
+      >
+        TOC {primary}
+      </span>
+    );
   };
 
   // Helper for rendering Addon Icon / Avatar
@@ -648,9 +680,12 @@ export const AddonList: React.FC<Props> = ({
                             <div className="flex items-center gap-3">
                               {renderAvatar(addon, 'w-8 h-8 text-[11px]')}
                               <div className="min-w-0 flex-1">
-                                <p className="font-bold text-white group-hover:text-amber-400 transition-colors truncate">
-                                  {addon.name}
-                                </p>
+                                <div className="flex items-center gap-1.5">
+                                  <p className="font-bold text-white group-hover:text-amber-400 transition-colors truncate">
+                                    {addon.name}
+                                  </p>
+                                  {renderInterfaceBadge(addon)}
+                                </div>
                                 <p className="text-[10px] text-slate-500 truncate font-mono">
                                   {addon.folders[0] || addon.id.replace('local:', '')}
                                 </p>
@@ -761,6 +796,7 @@ export const AddonList: React.FC<Props> = ({
                           </span>
 
                           <span className="text-[11px] text-slate-400">by {addon.author}</span>
+                          {renderInterfaceBadge(addon)}
                         </div>
 
                         {addon.summary && (

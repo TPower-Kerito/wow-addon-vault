@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import type { Settings } from '../types';
+import type { FlavorInfo, GameFlavor, Settings } from '../types';
 import {
   Compass,
   Layers,
@@ -7,7 +7,6 @@ import {
   ArrowUpCircle,
   FolderOpen,
   Settings as SettingsIcon,
-  Shield,
   Scan,
   AlertTriangle,
   ChevronDown,
@@ -30,14 +29,16 @@ interface Props {
   onOpenSettings: () => void;
   onOpenFolder: () => void;
   onOpenSharePack: () => void;
-  onGameFlavorChange: (flavor: 'retail' | 'forever' | 'all') => void;
+  detectedFlavors: FlavorInfo[];
+  onGameFlavorChange: (flavor: GameFlavor) => void;
 }
 
-const GAME_FLAVORS = [
-  { id: 'retail', label: 'Retail' },
-  { id: 'forever', label: 'WoW Forever' },
-  { id: 'all', label: 'All Branches' },
-] as const;
+const DEFAULT_GAME_FLAVORS: Array<{ id: GameFlavor; label: string; versionHint: string }> = [
+  { id: 'retail', label: 'Retail', versionHint: '11.x / 12.x' },
+  { id: 'forever', label: 'WoW Forever', versionHint: '1.60.x' },
+  { id: 'classic_era', label: 'Classic Era', versionHint: '1.15.x' },
+  { id: 'classic', label: 'Classic Progression', versionHint: '4.4.x / 5.5.x' },
+];
 
 export const Navbar: React.FC<Props> = ({
   activeTab,
@@ -54,15 +55,20 @@ export const Navbar: React.FC<Props> = ({
   onOpenSettings,
   onOpenFolder,
   onOpenSharePack,
+  detectedFlavors,
   onGameFlavorChange,
 }) => {
   const [flavorDropdownOpen, setFlavorDropdownOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const hasWowPath = Boolean(settings.wow_path && settings.wow_path.trim());
-  const currentFlavor = (settings.game_flavor as 'retail' | 'forever' | 'all') || 'retail';
+  const currentFlavor: GameFlavor = (settings.game_flavor as GameFlavor) || 'retail';
+  const activeFlavorInfo = detectedFlavors.find((f) => f.id === currentFlavor);
+  const activePath = activeFlavorInfo?.resolved_path || settings.wow_path || '';
+  const hasWowPath = Boolean(activePath.trim() && (activeFlavorInfo ? activeFlavorInfo.detected : true));
   const currentFlavorLabel =
-    GAME_FLAVORS.find((f) => f.id === currentFlavor)?.label || 'Retail';
+    activeFlavorInfo?.label ||
+    DEFAULT_GAME_FLAVORS.find((f) => f.id === currentFlavor)?.label ||
+    'Retail';
 
   // Close dropdown on click outside
   useEffect(() => {
@@ -81,8 +87,8 @@ export const Navbar: React.FC<Props> = ({
         {/* Left: Branding & Main Navigation Tabs */}
         <div className="flex items-center gap-6">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-500/20 to-purple-600/20 border border-amber-500/40 flex items-center justify-center text-amber-400 shadow-lg shadow-amber-500/10">
-              <Shield size={20} className="text-amber-400" />
+            <div className="w-9 h-9 rounded-xl overflow-hidden border border-amber-500/40 flex items-center justify-center bg-[#0d0f15] shadow-lg shadow-amber-500/10">
+              <img src="/logo.png" alt="WoW Addon Vault Logo" className="w-full h-full object-cover" />
             </div>
             <div>
               <h1 className="text-base font-black text-white tracking-wide">
@@ -141,9 +147,13 @@ export const Navbar: React.FC<Props> = ({
             <button
               onClick={() => setFlavorDropdownOpen(!flavorDropdownOpen)}
               className="bg-[#161922] hover:bg-[#202534] border border-[#262c3d] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-sm"
-              title="Select Game Version"
+              title="Select Game Flavor"
             >
-              <span className="w-2 h-2 rounded-full bg-purple-500" />
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  activeFlavorInfo?.detected ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
               <span>{currentFlavorLabel}</span>
               <ChevronDown
                 size={14}
@@ -154,24 +164,41 @@ export const Navbar: React.FC<Props> = ({
             </button>
 
             {flavorDropdownOpen && (
-              <div className="absolute top-full left-0 mt-1.5 w-40 bg-[#161922] border border-[#262c3d] rounded-xl shadow-2xl z-50 overflow-hidden py-1 animate-in fade-in zoom-in-95 duration-150">
-                {GAME_FLAVORS.map((f) => (
-                  <button
-                    key={f.id}
-                    onClick={() => {
-                      onGameFlavorChange(f.id);
-                      setFlavorDropdownOpen(false);
-                    }}
-                    className={`w-full px-3.5 py-2 text-xs font-semibold text-left flex items-center justify-between transition-colors ${
-                      currentFlavor === f.id
-                        ? 'bg-amber-500/15 text-amber-400'
-                        : 'text-slate-300 hover:bg-[#202534] hover:text-white'
-                    }`}
-                  >
-                    <span>{f.label}</span>
-                    {currentFlavor === f.id && <Check size={14} className="text-amber-400" />}
-                  </button>
-                ))}
+              <div className="absolute top-full left-0 mt-1.5 w-60 bg-[#161922] border border-[#262c3d] rounded-xl shadow-2xl z-50 overflow-hidden py-1 animate-in fade-in zoom-in-95 duration-150">
+                {DEFAULT_GAME_FLAVORS.map((f) => {
+                  const info = detectedFlavors.find((d) => d.id === f.id);
+                  const isDetected = Boolean(info?.detected);
+                  return (
+                    <button
+                      key={f.id}
+                      onClick={() => {
+                        onGameFlavorChange(f.id);
+                        setFlavorDropdownOpen(false);
+                      }}
+                      className={`w-full px-3.5 py-2 text-xs font-semibold text-left flex items-center justify-between transition-colors ${
+                        currentFlavor === f.id
+                          ? 'bg-amber-500/15 text-amber-400'
+                          : 'text-slate-300 hover:bg-[#202534] hover:text-white'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            isDetected ? 'bg-emerald-400' : 'bg-slate-600'
+                          }`}
+                          title={isDetected ? 'Detected on disk' : 'Not detected'}
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate">{info?.label || f.label}</div>
+                          <div className="text-[10px] text-slate-500 font-normal">
+                            {info?.version_hint || f.versionHint} • {isDetected ? 'Detected' : 'Not detected'}
+                          </div>
+                        </div>
+                      </div>
+                      {currentFlavor === f.id && <Check size={14} className="text-amber-400 shrink-0" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -180,17 +207,17 @@ export const Navbar: React.FC<Props> = ({
           <button
             onClick={onOpenSettings}
             className="text-xs text-slate-400 hover:text-slate-200 bg-[#161922] border border-[#262c3d] px-3 py-1.5 rounded-xl flex items-center gap-1.5 transition-colors max-w-xs truncate"
-            title={hasWowPath ? settings.wow_path : 'Click to configure WoW path'}
+            title={activePath || 'Click to configure WoW directory'}
           >
             {hasWowPath ? (
               <>
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
-                <span className="truncate">{settings.wow_path}</span>
+                <span className="truncate">{activePath}</span>
               </>
             ) : (
               <span className="text-amber-400 flex items-center gap-1 font-semibold animate-pulse">
                 <AlertTriangle size={13} />
-                Set WoW Path
+                Set {currentFlavorLabel} Path
               </span>
             )}
           </button>

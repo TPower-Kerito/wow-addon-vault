@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import type { Addon, AddonDetails } from '../types';
+import type { Addon, AddonDetails, GameFlavor } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import {
   ArrowLeft,
@@ -21,7 +21,7 @@ interface Props {
   details: AddonDetails;
   installedAddon?: Addon | null;
   viewMode: 'full' | 'drawer';
-  gameFlavor: 'retail' | 'forever' | 'all';
+  gameFlavor: GameFlavor;
   onClose: () => void;
   onInstallVersion: (version: string, downloadUrl: string) => void;
   installing: boolean;
@@ -53,7 +53,7 @@ export const AddonDetailsView: React.FC<Props> = ({
 
   // Filter versions by selected game branch
   const filteredVersions = details.versions.filter((ver) => {
-    if (showAllFlavors || gameFlavor === 'all') return true;
+    if (showAllFlavors) return true;
 
     const gv = ver.game_version.toLowerCase();
     if (gameFlavor === 'retail') {
@@ -61,6 +61,12 @@ export const AddonDetailsView: React.FC<Props> = ({
     }
     if (gameFlavor === 'forever') {
       return gv.includes('forever');
+    }
+    if (gameFlavor === 'classic_era') {
+      return gv.includes('classic era') || gv.includes('vanilla') || gv === 'classic';
+    }
+    if (gameFlavor === 'classic') {
+      return gv.includes('classic');
     }
     return true;
   });

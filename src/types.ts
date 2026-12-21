@@ -1,8 +1,23 @@
+export type GameFlavor = 'retail' | 'forever' | 'classic_era' | 'classic';
+
+export interface FlavorInfo {
+  id: GameFlavor;
+  label: string;
+  folder_name: string;
+  version_hint: string;
+  resolved_path?: string | null;
+  addons_path?: string | null;
+  detected: boolean;
+  is_override: boolean;
+}
+
 export interface Settings {
   wow_path: string;
+  wow_root_path?: string | null;
+  flavor_paths?: Record<string, string>;
   github_token?: string | null;
   details_view_mode?: 'full' | 'drawer' | null;
-  game_flavor?: 'retail' | 'forever' | 'all' | null;
+  game_flavor?: GameFlavor | null;
   auto_update_addons?: boolean | null;
 }
 

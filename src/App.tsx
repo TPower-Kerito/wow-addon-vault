@@ -1,6 +1,14 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { Settings, Addon, AddonDetails, ScannedAddon, AppUpdateInfo } from './types';
+import type {
+  Settings,
+  Addon,
+  AddonDetails,
+  ScannedAddon,
+  AppUpdateInfo,
+  FlavorInfo,
+  GameFlavor,
+} from './types';
 import { Navbar } from './components/Navbar';
 import { AddonList } from './components/AddonList';
 import { BrowseView } from './components/BrowseView';
@@ -14,12 +22,16 @@ export function App() {
   const [activeTab, setActiveTab] = useState<'my-addons' | 'browse'>('my-addons');
   const [settings, setSettings] = useState<Settings>({
     wow_path: '',
+    wow_root_path: null,
+    flavor_paths: {},
     github_token: null,
     details_view_mode: 'full',
     game_flavor: 'retail',
     auto_update_addons: false,
   });
+  const [detectedFlavors, setDetectedFlavors] = useState<FlavorInfo[]>([]);
   const [addons, setAddons] = useState<Addon[]>([]);
+  const flavorSwitchSeqRef = useRef(0);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatingAll, setUpdatingAll] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
@@ -71,6 +83,9 @@ export function App() {
       const loadedSettings = await invoke<Settings>('get_settings');
       setSettings(loadedSettings);
 
+      const flavors = await invoke<FlavorInfo[]>('get_detected_flavors');
+      setDetectedFlavors(flavors);
+
       const loadedAddons = await invoke<Addon[]>('get_addons');
       setAddons(loadedAddons);
 
@@ -79,10 +94,13 @@ export function App() {
       if (!effectivePath || !effectivePath.trim()) {
         const detected = await invoke<string | null>('auto_detect_wow_path');
         if (detected) {
-          effectivePath = detected;
-          const updated = { ...loadedSettings, wow_path: detected };
-          await invoke('save_settings', { settings: updated });
-          setSettings(updated);
+          const saved = await invoke<Settings>('save_settings', {
+            settings: { ...loadedSettings, wow_root_path: detected },
+          });
+          setSettings(saved);
+          effectivePath = saved.wow_path;
+          const refreshedFlavors = await invoke<FlavorInfo[]>('get_detected_flavors');
+          setDetectedFlavors(refreshedFlavors);
         } else {
           setIsSettingsOpen(true);
         }
@@ -105,9 +123,18 @@ export function App() {
   };
 
   const handleSaveSettings = async (newSettings: Settings) => {
+    const seq = ++flavorSwitchSeqRef.current;
     try {
-      await invoke('save_settings', { settings: newSettings });
-      setSettings(newSettings);
+      const saved = await invoke<Settings>('save_settings', { settings: newSettings });
+      if (seq !== flavorSwitchSeqRef.current) return;
+      setSettings(saved);
+      const [flavors, flavorAddons] = await Promise.all([
+        invoke<FlavorInfo[]>('get_detected_flavors'),
+        invoke<Addon[]>('get_addons'),
+      ]);
+      if (seq !== flavorSwitchSeqRef.current) return;
+      setDetectedFlavors(flavors);
+      setAddons(flavorAddons);
       showToast('Settings saved successfully!');
     } catch (err: any) {
       alert(`Failed to save settings: ${err}`);
@@ -135,11 +162,28 @@ export function App() {
     }
   };
 
-  const handleGameFlavorChange = async (flavor: 'retail' | 'forever' | 'all') => {
-    const updated = { ...settings, game_flavor: flavor };
-    setSettings(updated);
+  const handleGameFlavorChange = async (flavor: GameFlavor) => {
+    const seq = ++flavorSwitchSeqRef.current;
+    setSelectedDetails(null);
+    const optimistic = { ...settings, game_flavor: flavor };
+    setSettings(optimistic);
     try {
-      await invoke('save_settings', { settings: updated });
+      const saved = await invoke<Settings>('save_settings', { settings: optimistic });
+      if (seq !== flavorSwitchSeqRef.current) return;
+      setSettings(saved);
+      const [flavors, flavorAddons] = await Promise.all([
+        invoke<FlavorInfo[]>('get_detected_flavors'),
+        invoke<Addon[]>('get_addons'),
+      ]);
+      if (seq !== flavorSwitchSeqRef.current) return;
+      setDetectedFlavors(flavors);
+      setAddons(flavorAddons);
+      const flavorMeta = flavors.find((f) => f.id === flavor);
+      showToast(
+        flavorMeta?.detected
+          ? `Switched to ${flavorMeta.label} (${flavorAddons.length} addons)`
+          : `Switched to ${flavorMeta?.label || flavor} (directory not detected yet)`
+      );
     } catch (e) {
       console.error(e);
     }
@@ -183,9 +227,11 @@ export function App() {
   };
 
   const executeCheckUpdates = async (autoUpdateIfFound = false, isBackground = false) => {
+    const seq = flavorSwitchSeqRef.current;
     setCheckingUpdates(true);
     try {
       const refreshed = await invoke<Addon[]>('check_all_updates');
+      if (seq !== flavorSwitchSeqRef.current) return;
       setAddons(refreshed);
       const toUpdate = refreshed.filter(isAddonUpdatable);
       const count = toUpdate.length;
@@ -423,7 +469,7 @@ export function App() {
 
   const updateCount = addons.filter(isAddonUpdatable).length;
   const viewMode = (settings.details_view_mode as 'full' | 'drawer') || 'full';
-  const gameFlavor = (settings.game_flavor as 'retail' | 'forever' | 'all') || 'retail';
+  const gameFlavor: GameFlavor = (settings.game_flavor as GameFlavor) || 'retail';
 
   return (
     <div className="min-h-screen bg-[#0d0f15] text-slate-100 flex flex-col font-sans select-none">
@@ -454,6 +500,7 @@ export function App() {
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenFolder={handleOpenFolder}
         onOpenSharePack={() => setIsSharePackOpen(true)}
+        detectedFlavors={detectedFlavors}
         onGameFlavorChange={handleGameFlavorChange}
       />
 
@@ -549,6 +596,7 @@ export function App() {
             {activeTab === 'my-addons' ? (
               <AddonList
                 addons={addons}
+                gameFlavor={gameFlavor}
                 installingId={installingId}
                 onInstallOrUpdate={handleInstallOrUpdate}
                 onDelete={handleDelete}
@@ -596,6 +644,7 @@ export function App() {
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         settings={settings}
+        detectedFlavors={detectedFlavors}
         onSave={handleSaveSettings}
       />
 
