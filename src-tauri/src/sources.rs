@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::models::{
     Addon, AddonDetails, AddonVersion, CatalogueEntry, GitHubEtagEntry, TukuiAddon,
-    WagoSearchResult,
+    WagoSearchResult, WowiFileDetails, WowiFileListItem,
 };
 use crate::state::AppState;
 use std::fs;
@@ -635,6 +635,196 @@ pub async fn fetch_github_update(
     })
 }
 
+// ----------------------------------------------------
+// Wago.io Dynamic Inertia v2 Integration
+// ----------------------------------------------------
+
+/// Extracts the Inertia asset `version` hash from Wago HTML (`<script data-page="app" type="application/json">{...}</script>`
+/// or legacy `data-page="..."` attribute).
+pub fn extract_wago_inertia_version(html: &str) -> Option<String> {
+    // 1. Inertia v2 script tag: <script data-page="app" type="application/json">{...}</script>
+    if let Some(dp_pos) = html.find("data-page") {
+        let after_dp = &html[dp_pos..];
+        if let Some(tag_end) = after_dp.find('>') {
+            let after_tag = &after_dp[tag_end + 1..];
+            if let Some(close_script) = after_tag.find("</script>") {
+                let json_str = after_tag[..close_script].trim();
+                if json_str.starts_with('{') {
+                    if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+                        if let Some(ver) = val["version"].as_str() {
+                            if !ver.is_empty() {
+                                return Some(ver.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Legacy Inertia v1 attribute: data-page="{&quot;version&quot;:...}"
+    if let Some(raw_attr) = extract_between(html, "data-page=\"", "\"") {
+        let decoded = html_escape::decode_html_entities(raw_attr);
+        if decoded.trim().starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(&decoded) {
+                if let Some(ver) = val["version"].as_str() {
+                    if !ver.is_empty() {
+                        return Some(ver.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+async fn get_or_fetch_wago_version(
+    state: &AppState,
+    force_refresh: bool,
+    location_url: Option<&str>,
+) -> Result<String, String> {
+    if !force_refresh {
+        if let Some(cached) = state.get_wago_version().await {
+            return Ok(cached);
+        }
+    }
+
+    let bootstrap_url = location_url
+        .filter(|u| u.starts_with("https://addons.wago.io"))
+        .unwrap_or("https://addons.wago.io/");
+
+    let res = state
+        .http
+        .get(bootstrap_url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to bootstrap Wago Inertia version: {}", e))?;
+
+    if !res.status().is_success() {
+        return Err(format!("Wago bootstrap returned HTTP {}", res.status()));
+    }
+
+    let html = res
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Wago bootstrap HTML: {}", e))?;
+
+    let version = extract_wago_inertia_version(&html)
+        .ok_or_else(|| "Could not extract Inertia version from Wago HTML".to_string())?;
+
+    state.set_wago_version(version.clone()).await;
+    Ok(version)
+}
+
+/// Performs a Wago Inertia GET request with automatic `409 Conflict` version refresh & single retry.
+pub async fn wago_inertia_get(state: &AppState, url: &str) -> Result<Value, String> {
+    let mut version = get_or_fetch_wago_version(state, false, None).await?;
+
+    for attempt in 0..2 {
+        let res = state
+            .http
+            .get(url)
+            .header("X-Inertia", "true")
+            .header("X-Inertia-Version", &version)
+            .send()
+            .await
+            .map_err(|e| format!("Wago request failed: {}", e))?;
+
+        if res.status() == StatusCode::CONFLICT && attempt == 0 {
+            let loc = res
+                .headers()
+                .get("x-inertia-location")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            state.clear_wago_version().await;
+            version = get_or_fetch_wago_version(state, true, loc.as_deref()).await?;
+            continue;
+        }
+
+        if !res.status().is_success() {
+            return Err(format!("Wago returned HTTP {}", res.status()));
+        }
+
+        let json: Value = res
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse Wago Inertia JSON: {}", e))?;
+        return Ok(json);
+    }
+
+    Err("Wago Inertia request failed after 409 version refresh".to_string())
+}
+
+pub fn format_download_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}K", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+/// Parses a structured Wago Inertia JSON addon item (`props.addons.data[]`).
+pub fn parse_wago_addon_item(item: &Value) -> Option<WagoSearchResult> {
+    if let Some(obj) = item.as_object() {
+        let slug = obj.get("slug")?.as_str()?.trim().to_string();
+        if slug.is_empty() {
+            return None;
+        }
+        let name = obj
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&slug)
+            .trim()
+            .to_string();
+        let summary = obj
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let author = obj
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Wago Author")
+            .trim()
+            .to_string();
+        let image_url = obj
+            .get("thumbnail_image")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let dl_count = obj.get("downloads").and_then(|v| v.as_u64());
+        let downloads = dl_count.map(format_download_count);
+        let updated_at = obj
+            .get("updated")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        return Some(WagoSearchResult {
+            name: html_escape::decode_html_entities(&name),
+            summary: html_escape::decode_html_entities(&summary),
+            slug,
+            author,
+            image_url,
+            downloads,
+            updated_at,
+            source: Some("wago".to_string()),
+            download_count: dl_count,
+            flavor_compatible: Some(true),
+        });
+    }
+
+    // Fallback if Wago ever returns an HTML string card
+    if let Some(html) = item.as_str() {
+        return parse_wago_search_card(html);
+    }
+
+    None
+}
+
 pub async fn fetch_wago_addon(
     state: &AppState,
     slug_or_url: &str,
@@ -642,6 +832,7 @@ pub async fn fetch_wago_addon(
 ) -> Result<Addon, String> {
     let slug = slug_or_url
         .trim()
+        .trim_start_matches("wago:")
         .trim_start_matches("https://addons.wago.io/addons/")
         .trim_end_matches('/');
 
@@ -661,6 +852,7 @@ pub async fn fetch_wago_addon(
         source: "wago".to_string(),
         repo: None,
         wago_slug: Some(slug.to_string()),
+        wowi_id: None,
         installed_version: None,
         latest_version: details.latest_version,
         has_update: true,
@@ -680,6 +872,7 @@ pub async fn browse_wago(
     page: u32,
     query: Option<String>,
     category: Option<String>,
+    game_flavor: Option<&str>,
 ) -> Result<Vec<WagoSearchResult>, String> {
     let mut url = format!("https://addons.wago.io/?page={}", page);
     if let Some(q) = query {
@@ -692,32 +885,25 @@ pub async fn browse_wago(
             url.push_str(&format!("&category={}", urlencoding(cat.trim())));
         }
     }
-
-    let res = state
-        .http
-        .get(&url)
-        .header("X-Inertia", "true")
-        .header("X-Inertia-Version", "c6db0d1fefc7506d695898e263277ce5")
-        .send()
-        .await
-        .map_err(|e| format!("Wago catalog error: {}", e))?;
-
-    if !res.status().is_success() {
-        return Err(format!("Wago catalog returned HTTP {}", res.status()));
+    if let Some(fl) = game_flavor {
+        let wago_gv = match crate::config::normalize_flavor_id(Some(fl)) {
+            "forever" => Some("forever"),
+            "classic_era" => Some("classic"),
+            "classic" => Some("mop"),
+            _ => Some("retail"),
+        };
+        if let Some(gv) = wago_gv {
+            url.push_str(&format!("&game_version={}", gv));
+        }
     }
 
-    let json: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse Wago catalog JSON: {}", e))?;
+    let json = wago_inertia_get(state, &url).await?;
 
     let mut results = Vec::new();
     if let Some(items) = json["props"]["addons"]["data"].as_array() {
         for item in items {
-            if let Some(html) = item.as_str() {
-                if let Some(parsed) = parse_wago_search_card(html) {
-                    results.push(parsed);
-                }
+            if let Some(parsed) = parse_wago_addon_item(item) {
+                results.push(parsed);
             }
         }
     }
@@ -937,6 +1123,7 @@ pub async fn get_addon_catalogue(
 pub struct CatalogueIndex {
     pub by_curse_id: std::collections::HashMap<String, CatalogueEntry>,
     pub by_wago_id: std::collections::HashMap<String, CatalogueEntry>,
+    pub by_wowi_id: std::collections::HashMap<String, CatalogueEntry>,
     pub by_name: std::collections::HashMap<String, CatalogueEntry>,
 }
 
@@ -954,6 +1141,12 @@ impl CatalogueIndex {
                 let clean_wid = wid.trim().to_string();
                 if !clean_wid.is_empty() && clean_wid != "0" {
                     index.by_wago_id.insert(clean_wid, entry.clone());
+                }
+            }
+            if let Some(wowi) = &entry.wowi_id {
+                let clean_wowi = wowi.trim().to_string();
+                if !clean_wowi.is_empty() && clean_wowi != "0" {
+                    index.by_wowi_id.insert(clean_wowi, entry.clone());
                 }
             }
             let clean_name = entry.name.trim().to_lowercase().replace(' ', "-").replace('_', "-");
@@ -974,6 +1167,16 @@ impl CatalogueIndex {
         wago_id: Option<&str>,
         folder_or_name: &str,
     ) -> Option<&CatalogueEntry> {
+        self.lookup_full(curse_id, wago_id, None, folder_or_name)
+    }
+
+    pub fn lookup_full(
+        &self,
+        curse_id: Option<&str>,
+        wago_id: Option<&str>,
+        wowi_id: Option<&str>,
+        folder_or_name: &str,
+    ) -> Option<&CatalogueEntry> {
         if let Some(cid) = curse_id {
             let clean_cid = cid.trim();
             if !clean_cid.is_empty() && clean_cid != "0" {
@@ -992,6 +1195,15 @@ impl CatalogueIndex {
             }
         }
 
+        if let Some(wowi) = wowi_id {
+            let clean_wowi = wowi.trim();
+            if !clean_wowi.is_empty() && clean_wowi != "0" {
+                if let Some(found) = self.by_wowi_id.get(clean_wowi) {
+                    return Some(found);
+                }
+            }
+        }
+
         let clean_name = folder_or_name.trim().to_lowercase();
         if let Some(found) = self.by_name.get(&clean_name) {
             return Some(found);
@@ -1004,6 +1216,282 @@ impl CatalogueIndex {
 
         None
     }
+}
+
+// ----------------------------------------------------
+// WoWInterface API v4 Integration (https://api.mmoui.com/v4/game/WOW/)
+// ----------------------------------------------------
+
+/// Parses a WoWInterface addon ID from a numeric ID, `wowi:12345`,
+/// `https://www.wowinterface.com/downloads/info12345-AddonName.html`,
+/// `https://www.wowinterface.com/downloads/fileinfo.php?id=12345`,
+/// or `https://api.mmoui.com/v4/game/WOW/filedetails/12345.json`.
+pub fn parse_wowi_id(input: &str) -> Result<String, String> {
+    let trimmed = input.trim().trim_start_matches("wowi:").trim();
+    if trimmed.is_empty() {
+        return Err("WoWInterface ID or URL cannot be empty.".to_string());
+    }
+
+    // 1. Pure numeric ID
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(trimmed.to_string());
+    }
+
+    // 2. Parse URL
+    let url_str = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{}", trimmed)
+    };
+
+    if let Ok(parsed) = Url::parse(&url_str) {
+        let host = parsed.host_str().unwrap_or("").to_lowercase();
+        if host.contains("wowinterface.com") || host.contains("mmoui.com") {
+            // Check query param ?id=12345
+            for (k, v) in parsed.query_pairs() {
+                if k.eq_ignore_ascii_case("id") && !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                    return Ok(v.to_string());
+                }
+            }
+            // Check path segments: info12345-Name.html, download12345-Name.html, 12345.json
+            let path = parsed.path().to_lowercase();
+            for prefix in ["info", "download", "filedetails/"] {
+                if let Some(pos) = path.find(prefix) {
+                    let rest = &path[pos + prefix.len()..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() {
+                        return Ok(digits);
+                    }
+                }
+            }
+        }
+    }
+
+    Err("Invalid WoWInterface ID or URL. Use a numeric ID (e.g. '3826') or wowinterface.com URL.".to_string())
+}
+
+pub fn wowi_supports_flavor(game_versions: &[String], game_flavor: &str) -> bool {
+    if game_versions.is_empty() {
+        return true;
+    }
+    let norm = crate::config::normalize_flavor_id(Some(game_flavor));
+    game_versions.iter().any(|v| {
+        let t = v.trim();
+        match norm {
+            "forever" => t.starts_with("1.60") || t.starts_with("160"),
+            "classic_era" => t.starts_with("1.15") || t.starts_with("1.14") || t.starts_with("1.13"),
+            "classic" => t.starts_with("4.4") || t.starts_with("5.5") || t.starts_with("3.4") || t.starts_with("2.5"),
+            _ => t.starts_with("11.") || t.starts_with("12.") || t.starts_with("10."),
+        }
+    })
+}
+
+fn format_epoch_ms_date(ms: Option<i64>) -> Option<String> {
+    let ts = ms?;
+    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    chrono::DateTime::from_timestamp(secs, 0).map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+pub fn strip_bbcode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for c in input.chars() {
+        if c == '[' {
+            in_tag = true;
+        } else if c == ']' && in_tag {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+pub async fn get_wowi_filelist(state: &AppState) -> Vec<WowiFileListItem> {
+    if let Some(cached) = state.get_cached_wowi().await {
+        return cached;
+    }
+
+    let cache_file = crate::config::get_app_dir().join("wowi_filelist_cache.json");
+    let disk_valid = if cache_file.exists() {
+        fs::metadata(&cache_file)
+            .ok()
+            .and_then(|m| {
+                let len = m.len();
+                m.modified()
+                    .ok()
+                    .and_then(|mod_time| SystemTime::now().duration_since(mod_time).ok())
+                    .map(|elapsed| elapsed < Duration::from_secs(24 * 3600) && len > 1000)
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if disk_valid {
+        if let Ok(content) = fs::read_to_string(&cache_file) {
+            if let Ok(items) = serde_json::from_str::<Vec<WowiFileListItem>>(&content) {
+                if !items.is_empty() {
+                    state.set_cached_wowi(items.clone()).await;
+                    return items;
+                }
+            }
+        }
+    }
+
+    if let Ok(res) = state
+        .http
+        .get("https://api.mmoui.com/v4/game/WOW/filelist.json")
+        .send()
+        .await
+    {
+        if res.status().is_success() {
+            if let Ok(text) = res.text().await {
+                if let Ok(items) = serde_json::from_str::<Vec<WowiFileListItem>>(&text) {
+                    if !items.is_empty() {
+                        let _ = fs::write(&cache_file, &text);
+                        state.set_cached_wowi(items.clone()).await;
+                        return items;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to stale disk cache if network failed
+    if cache_file.exists() {
+        if let Ok(content) = fs::read_to_string(&cache_file) {
+            if let Ok(items) = serde_json::from_str::<Vec<WowiFileListItem>>(&content) {
+                state.set_cached_wowi(items.clone()).await;
+                return items;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+pub async fn fetch_wowi_details(
+    state: &AppState,
+    id_or_url: &str,
+    game_flavor: Option<&str>,
+) -> Result<AddonDetails, String> {
+    let wowi_id = parse_wowi_id(id_or_url)?;
+    let url = format!("https://api.mmoui.com/v4/game/WOW/filedetails/{}.json", wowi_id);
+
+    let res = state
+        .http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("WoWInterface request failed: {}", e))?;
+
+    if !res.status().is_success() {
+        return Err(format!("WoWInterface addon '{}' not found (HTTP {})", wowi_id, res.status()));
+    }
+
+    let list: Vec<WowiFileDetails> = res
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse WoWInterface filedetails JSON: {}", e))?;
+
+    let d = list
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("WoWInterface returned empty details for ID {}", wowi_id))?;
+
+    let download_url = d
+        .download_uri
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("WoWInterface addon '{}' has no download URI.", d.title))?;
+
+    let release_date = format_epoch_ms_date(d.last_update);
+    let description = d
+        .description
+        .as_deref()
+        .map(strip_bbcode)
+        .unwrap_or_default();
+    let summary = description
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("WoWInterface community addon")
+        .chars()
+        .take(180)
+        .collect::<String>();
+    let changelog = d
+        .change_log
+        .as_deref()
+        .map(strip_bbcode)
+        .filter(|s| !s.is_empty());
+
+    let image_url = d
+        .images
+        .first()
+        .and_then(|img| img.thumb_url.clone().or_else(|| img.image_url.clone()));
+    let screenshots: Vec<String> = d
+        .images
+        .iter()
+        .filter_map(|img| img.image_url.clone().or_else(|| img.thumb_url.clone()))
+        .collect();
+
+    let flavor_lbl = crate::config::flavor_label(game_flavor).to_string();
+
+    Ok(AddonDetails {
+        id: format!("wowi:{}", d.id),
+        name: d.title,
+        author: if d.author.trim().is_empty() {
+            "WoWInterface Author".to_string()
+        } else {
+            d.author
+        },
+        summary,
+        description,
+        image_url,
+        screenshots,
+        versions: vec![AddonVersion {
+            version: d.version.clone(),
+            game_version: flavor_lbl,
+            download_url: download_url.clone(),
+            release_date,
+            changelog,
+            stability: Some("Release".to_string()),
+        }],
+        download_url: Some(download_url),
+        website_url: Some(format!("https://www.wowinterface.com/downloads/info{}.html", d.id)),
+        source: "wowi".to_string(),
+        downloads: Some(d.downloads.to_string()),
+        latest_version: Some(d.version),
+    })
+}
+
+pub async fn fetch_wowi_addon(
+    state: &AppState,
+    id_or_url: &str,
+    game_flavor: Option<&str>,
+) -> Result<Addon, String> {
+    let wowi_id = parse_wowi_id(id_or_url)?;
+    let details = fetch_wowi_details(state, &wowi_id, game_flavor).await?;
+
+    Ok(Addon {
+        id: format!("wowi:{}", wowi_id),
+        name: details.name,
+        author: details.author,
+        source: "wowi".to_string(),
+        repo: None,
+        wago_slug: None,
+        wowi_id: Some(wowi_id),
+        installed_version: None,
+        latest_version: details.latest_version,
+        has_update: true,
+        folders: Vec::new(),
+        download_url: details.download_url,
+        summary: Some(details.summary),
+        image_url: details.image_url,
+        updated_at: details.versions.first().and_then(|v| v.release_date.clone()),
+        ignored: None,
+        release_channel: None,
+        interface_versions: None,
+    })
 }
 
 // ----------------------------------------------------
@@ -1120,6 +1608,9 @@ pub async fn search_github_addons(
                     image_url: avatar,
                     downloads: Some(format!("⭐ {}", stars)),
                     updated_at: item["updated_at"].as_str().map(|s| s.to_string()),
+                    source: Some("github".to_string()),
+                    download_count: Some(stars * 100),
+                    flavor_compatible: Some(true),
                 });
             }
         }
@@ -1128,7 +1619,132 @@ pub async fn search_github_addons(
     Ok(results)
 }
 
-// Combined Browse with Tukui + GitHub Catalogue + Wago
+fn normalize_title_key(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn source_richness_score(item: &WagoSearchResult) -> i64 {
+    let mut score = 0i64;
+    if item.image_url.is_some() {
+        score += 40;
+    }
+    if item.download_count.unwrap_or(0) > 0 {
+        score += 30;
+    }
+    if !item.summary.trim().is_empty() && !item.summary.starts_with("Open source addon on GitHub:") {
+        score += 20;
+    }
+    match item.source.as_deref().unwrap_or("") {
+        "wago" => score += 15,
+        "tukui" => score += 20,
+        "wowi" => score += 10,
+        _ => score += 5,
+    }
+    score
+}
+
+/// Deduplicates search results across Wago, WoWInterface, Tukui, and GitHub,
+/// merging richer metadata (icons/downloads) and ranking cleanly by relevance, popularity, or recency.
+pub fn deduplicate_and_rank_results(
+    items: Vec<WagoSearchResult>,
+    query: &str,
+    sort_by: &str,
+) -> Vec<WagoSearchResult> {
+    let mut by_key: std::collections::HashMap<String, WagoSearchResult> =
+        std::collections::HashMap::new();
+
+    for item in items {
+        let key = normalize_title_key(&item.name);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(existing) = by_key.get_mut(&key) {
+            // Keep the richer entry as primary, merging missing icon/downloads from the other
+            if source_richness_score(&item) > source_richness_score(existing) {
+                let mut winner = item;
+                if winner.image_url.is_none() {
+                    winner.image_url = existing.image_url.clone();
+                }
+                if winner.download_count.is_none() {
+                    winner.download_count = existing.download_count;
+                }
+                if winner.downloads.is_none() {
+                    winner.downloads = existing.downloads.clone();
+                }
+                *existing = winner;
+            } else {
+                if existing.image_url.is_none() && item.image_url.is_some() {
+                    existing.image_url = item.image_url;
+                }
+                if existing.download_count.is_none() && item.download_count.is_some() {
+                    existing.download_count = item.download_count;
+                }
+            }
+        } else {
+            by_key.insert(key, item);
+        }
+    }
+
+    let q_low = query.trim().to_lowercase();
+    let mut list: Vec<WagoSearchResult> = by_key.into_values().collect();
+
+    match sort_by.to_lowercase().as_str() {
+        "popularity" => {
+            list.sort_by(|a, b| {
+                let da = a.download_count.unwrap_or(0);
+                let db = b.download_count.unwrap_or(0);
+                db.cmp(&da)
+                    .then_with(|| b.flavor_compatible.unwrap_or(true).cmp(&a.flavor_compatible.unwrap_or(true)))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        "updated" => {
+            list.sort_by(|a, b| {
+                let ua = a.updated_at.as_deref().unwrap_or("");
+                let ub = b.updated_at.as_deref().unwrap_or("");
+                ub.cmp(ua)
+                    .then_with(|| b.download_count.unwrap_or(0).cmp(&a.download_count.unwrap_or(0)))
+            });
+        }
+        _ => {
+            // Relevance ranking: exact/prefix match + flavor compatibility + popularity + richness
+            let score_item = |item: &WagoSearchResult| -> i64 {
+                let mut score = source_richness_score(item);
+                let name_low = item.name.to_lowercase();
+                if !q_low.is_empty() {
+                    if name_low == q_low {
+                        score += 1000;
+                    } else if name_low.starts_with(&q_low) {
+                        score += 500;
+                    } else if name_low.contains(&q_low) {
+                        score += 250;
+                    }
+                }
+                if item.flavor_compatible.unwrap_or(true) {
+                    score += 150;
+                }
+                let dls = item.download_count.unwrap_or(0);
+                if dls > 0 {
+                    score += ((dls as f64).log10() * 20.0) as i64;
+                }
+                score
+            };
+
+            list.sort_by(|a, b| {
+                score_item(b)
+                    .cmp(&score_item(a))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+    }
+
+    list
+}
+
+// Unified, Deduplicated & Ranked Browse across Wago + WoWInterface + Tukui + GitHub Catalogue
 pub async fn browse_addons_combined(
     state: &AppState,
     page: u32,
@@ -1136,13 +1752,29 @@ pub async fn browse_addons_combined(
     category: Option<String>,
     github_token: Option<&str>,
     game_flavor: Option<&str>,
+    source_filter: Option<&str>,
+    sort_by: Option<&str>,
 ) -> Result<Vec<WagoSearchResult>, String> {
     let mut combined: Vec<WagoSearchResult> = Vec::new();
     let q_str = query.as_deref().unwrap_or("").trim().to_lowercase();
     let active_flavor = crate::config::normalize_flavor_id(game_flavor);
+    let src_filter = source_filter.unwrap_or("all").to_lowercase();
+    let sort_mode = sort_by.unwrap_or("relevance");
 
-    // 1. Check Tukui for matches (uses 15-min in-memory cache)
-    if page == 1 {
+    let want = |s: &str| src_filter == "all" || src_filter == s;
+
+    // 1. Wago.io (structured Inertia v2 JSON)
+    if want("wago") {
+        match browse_wago(state, page, query.clone(), category.clone(), Some(active_flavor)).await {
+            Ok(wago_results) => combined.extend(wago_results),
+            Err(err) => {
+                log::warn!("Wago browse failed ({}), continuing with other sources", err);
+            }
+        }
+    }
+
+    // 2. Tukui Official (15-min in-memory cache, page 1 only)
+    if page == 1 && want("tukui") {
         if let Ok(tukui_list) = fetch_tukui_addons(state).await {
             for t in tukui_list {
                 let matches_q = q_str.is_empty()
@@ -1153,93 +1785,151 @@ pub async fn browse_addons_combined(
                 if matches_q {
                     combined.push(WagoSearchResult {
                         name: t.name,
-                        summary: t.small_desc.unwrap_or_else(|| "Tukui/ElvUI community addon".to_string()),
+                        summary: t
+                            .small_desc
+                            .unwrap_or_else(|| "Tukui/ElvUI community addon".to_string()),
                         slug: format!("tukui:{}", t.slug),
                         author: t.author,
                         image_url: t.logo_url,
                         downloads: Some("Tukui Official".to_string()),
                         updated_at: t.last_update,
+                        source: Some("tukui".to_string()),
+                        download_count: Some(500_000),
+                        flavor_compatible: Some(true),
                     });
                 }
             }
         }
     }
 
-    // 2. Search GitHub Catalogue (flavor-aware prioritization)
-    let catalogue = get_addon_catalogue(state, github_token).await;
-    if !q_str.is_empty() {
-        let mut flavor_matches: Vec<&CatalogueEntry> = Vec::new();
-        let mut other_matches: Vec<&CatalogueEntry> = Vec::new();
-        for c in &catalogue {
-            if c.name.to_lowercase().contains(&q_str)
-                || c.description.as_deref().unwrap_or("").to_lowercase().contains(&q_str)
-            {
-                if catalogue_entry_supports_flavor(c, active_flavor) {
-                    flavor_matches.push(c);
+    // 3. WoWInterface (`filelist.json` 24h disk + 1h memory cache)
+    if want("wowi") {
+        let wowi_list = get_wowi_filelist(state).await;
+        let mut wowi_matches: Vec<&WowiFileListItem> = wowi_list
+            .iter()
+            .filter(|item| {
+                if q_str.is_empty() {
+                    item.downloads >= 50_000
                 } else {
-                    other_matches.push(c);
+                    item.title.to_lowercase().contains(&q_str)
+                        || item.author.to_lowercase().contains(&q_str)
                 }
-            }
-        }
-        for c in flavor_matches.into_iter().chain(other_matches).take(15) {
+            })
+            .collect();
+
+        wowi_matches.sort_by(|a, b| {
+            let ca = wowi_supports_flavor(&a.game_versions, active_flavor);
+            let cb = wowi_supports_flavor(&b.game_versions, active_flavor);
+            cb.cmp(&ca).then_with(|| b.downloads.cmp(&a.downloads))
+        });
+
+        let per_page = 12usize;
+        let skip = ((page.saturating_sub(1)) as usize) * per_page;
+        for item in wowi_matches.into_iter().skip(skip).take(per_page) {
+            let compat = wowi_supports_flavor(&item.game_versions, active_flavor);
+            let gv_summary = if item.game_versions.is_empty() {
+                "WoWInterface addon".to_string()
+            } else {
+                format!("WoWInterface • v{} • Patches: {}", item.version, item.game_versions.join(", "))
+            };
             combined.push(WagoSearchResult {
-                name: c.name.clone(),
-                summary: c.description.clone().unwrap_or_else(|| format!("Open source addon on GitHub: {}", c.full_name)),
-                slug: format!("github:{}", c.full_name),
-                author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
+                name: item.title.clone(),
+                summary: gv_summary,
+                slug: format!("wowi:{}", item.id),
+                author: item.author.clone(),
                 image_url: None,
-                downloads: Some("GitHub".to_string()),
-                updated_at: None,
+                downloads: Some(format_download_count(item.downloads)),
+                updated_at: format_epoch_ms_date(item.last_update),
+                source: Some("wowi".to_string()),
+                download_count: Some(item.downloads),
+                flavor_compatible: Some(compat),
             });
         }
     }
 
-    // 3. GitHub Search API (if query provided and not too short)
-    if !q_str.is_empty() && q_str.len() >= 3 && combined.len() < 10 {
-        if let Ok(gh_results) = search_github_addons(state, &q_str, github_token).await {
-            for g in gh_results {
-                if !combined.iter().any(|existing| existing.slug.eq_ignore_ascii_case(&g.slug)) {
-                    combined.push(g);
+    // 4. Open GitHub Addon Catalogue (`addons.csv` 24h disk + 1h memory cache)
+    if want("github") {
+        let catalogue = get_addon_catalogue(state, github_token).await;
+        if !q_str.is_empty() {
+            let mut flavor_matches: Vec<&CatalogueEntry> = Vec::new();
+            let mut other_matches: Vec<&CatalogueEntry> = Vec::new();
+            for c in &catalogue {
+                if c.name.to_lowercase().contains(&q_str)
+                    || c.description.as_deref().unwrap_or("").to_lowercase().contains(&q_str)
+                {
+                    if catalogue_entry_supports_flavor(c, active_flavor) {
+                        flavor_matches.push(c);
+                    } else {
+                        other_matches.push(c);
+                    }
                 }
             }
-        }
-    }
+            let per_page = 15usize;
+            let skip = ((page.saturating_sub(1)) as usize) * per_page;
+            for c in flavor_matches
+                .into_iter()
+                .chain(other_matches)
+                .skip(skip)
+                .take(per_page)
+            {
+                let compat = catalogue_entry_supports_flavor(c, active_flavor);
+                combined.push(WagoSearchResult {
+                    name: c.name.clone(),
+                    summary: c.description.clone().unwrap_or_else(|| {
+                        format!("Open source addon on GitHub: {}", c.full_name)
+                    }),
+                    slug: format!("github:{}", c.full_name),
+                    author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
+                    image_url: None,
+                    downloads: Some("GitHub".to_string()),
+                    updated_at: None,
+                    source: Some("github".to_string()),
+                    download_count: None,
+                    flavor_compatible: Some(compat),
+                });
+            }
 
-    // 4. Query Wago (if it works, merge its results)
-    match browse_wago(state, page, query.clone(), category.clone()).await {
-        Ok(wago_results) => {
-            for w in wago_results {
-                if !combined.iter().any(|existing| existing.name.eq_ignore_ascii_case(&w.name)) {
-                    combined.push(w);
+            // Optional GitHub Search API fallback if very few results
+            if page == 1 && q_str.len() >= 3 && combined.len() < 8 {
+                if let Ok(gh_results) = search_github_addons(state, &q_str, github_token).await {
+                    combined.extend(gh_results);
                 }
             }
-        }
-        Err(err) => {
-            log::warn!("Wago browse failed ({}), returning alternative catalog results", err);
-        }
-    }
-
-    // If default page 1 and no query, ensure popular catalogue items are present if Wago was sparse
-    if page == 1 && q_str.is_empty() && combined.len() < 10 {
-        let popular_names = ["weakauras2", "bigwigs", "littlewigs", "plater-nameplates", "decursive", "mythicdungeontools", "raiderio-addon"];
-        for pop in &popular_names {
-            if let Some(c) = catalogue.iter().find(|entry| entry.name.to_lowercase() == *pop) {
-                if !combined.iter().any(|item| item.name.to_lowercase() == c.name.to_lowercase()) {
+        } else if page == 1 {
+            // Popular GitHub catalogue entries on default page 1
+            let popular_names = [
+                "weakauras2",
+                "bigwigs",
+                "littlewigs",
+                "plater-nameplates",
+                "decursive",
+                "mythicdungeontools",
+                "raiderio-addon",
+            ];
+            for pop in &popular_names {
+                if let Some(c) = catalogue.iter().find(|entry| entry.name.to_lowercase() == *pop) {
+                    let compat = catalogue_entry_supports_flavor(c, active_flavor);
                     combined.push(WagoSearchResult {
                         name: c.name.clone(),
-                        summary: c.description.clone().unwrap_or_else(|| format!("GitHub repo: {}", c.full_name)),
+                        summary: c
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| format!("GitHub repo: {}", c.full_name)),
                         slug: format!("github:{}", c.full_name),
                         author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
                         image_url: None,
                         downloads: Some("GitHub".to_string()),
                         updated_at: None,
+                        source: Some("github".to_string()),
+                        download_count: None,
+                        flavor_compatible: Some(compat),
                     });
                 }
             }
         }
     }
 
-    Ok(combined)
+    Ok(deduplicate_and_rank_results(combined, &q_str, sort_mode))
 }
 
 pub async fn fetch_wago_details(
@@ -1249,30 +1939,15 @@ pub async fn fetch_wago_details(
 ) -> Result<AddonDetails, String> {
     let clean_slug = slug
         .trim()
+        .trim_start_matches("wago:")
         .trim_start_matches("https://addons.wago.io/addons/")
         .trim_end_matches('/');
 
     let flavor = game_flavor.unwrap_or("retail").to_lowercase();
 
-    // 1. Fetch Main Addon Details
+    // 1. Fetch Main Addon Details via dynamic Inertia v2
     let main_url = format!("https://addons.wago.io/addons/{}", clean_slug);
-    let res = state
-        .http
-        .get(&main_url)
-        .header("X-Inertia", "true")
-        .header("X-Inertia-Version", "c6db0d1fefc7506d695898e263277ce5")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch Wago details: {}", e))?;
-
-    if !res.status().is_success() {
-        return Err(format!("Wago addon not found (HTTP {})", res.status()));
-    }
-
-    let json: Value = res
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse Wago response: {}", e))?;
+    let json = wago_inertia_get(state, &main_url).await?;
 
     let addon_obj = &json["props"]["addon"];
     let metadata_obj = &json["props"]["metadata"];
@@ -1295,22 +1970,13 @@ pub async fn fetch_wago_details(
     let mut primary_download_url = None;
     let mut latest_version_str = None;
 
-    // 2. Fetch Full Versions History
+    // 2. Fetch Full Versions History via dynamic Inertia v2
     let versions_url = format!("https://addons.wago.io/addons/{}/versions", clean_slug);
     let mut versions = Vec::new();
 
-    if let Ok(v_res) = state
-        .http
-        .get(&versions_url)
-        .header("X-Inertia", "true")
-        .header("X-Inertia-Version", "c6db0d1fefc7506d695898e263277ce5")
-        .send()
-        .await
-    {
-        if v_res.status().is_success() {
-            if let Ok(v_json) = v_res.json::<Value>().await {
-                if let Some(releases_data) = v_json["props"]["releases"]["data"].as_array() {
-                    for r in releases_data {
+    if let Ok(v_json) = wago_inertia_get(state, &versions_url).await {
+        if let Some(releases_data) = v_json["props"]["releases"]["data"].as_array() {
+            for r in releases_data {
                         let label = r["label"].as_str().unwrap_or("").to_string();
                         let dlink = r["download_link"].as_str().unwrap_or("").to_string();
                         if label.is_empty() || dlink.is_empty() {
@@ -1370,8 +2036,6 @@ pub async fn fetch_wago_details(
                             changelog,
                             stability: Some(stability.to_string()),
                         });
-                    }
-                }
             }
         }
     }
@@ -1478,6 +2142,9 @@ fn parse_wago_search_card(html: &str) -> Option<WagoSearchResult> {
         image_url: img,
         downloads,
         updated_at: None,
+        source: Some("wago".to_string()),
+        download_count: None,
+        flavor_compatible: Some(true),
     })
 }
 

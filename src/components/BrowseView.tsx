@@ -31,6 +31,20 @@ const CATEGORIES = [
   { id: '1', label: 'Chat & Communication' },
 ];
 
+const SOURCE_FILTERS = [
+  { id: 'all', label: 'All Sources' },
+  { id: 'wago', label: 'Wago' },
+  { id: 'github', label: 'GitHub' },
+  { id: 'wowi', label: 'WoWInterface' },
+  { id: 'tukui', label: 'Tukui' },
+] as const;
+
+const SORT_OPTIONS = [
+  { id: 'relevance', label: 'Relevance' },
+  { id: 'popularity', label: 'Popularity' },
+  { id: 'updated', label: 'Recently Updated' },
+] as const;
+
 export const BrowseView: React.FC<Props> = ({
   installedAddons,
   onSelectAddon,
@@ -41,6 +55,8 @@ export const BrowseView: React.FC<Props> = ({
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [category, setCategory] = useState('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'wago' | 'github' | 'wowi' | 'tukui'>('all');
+  const [sortBy, setSortBy] = useState<'relevance' | 'popularity' | 'updated'>('relevance');
   const [page, setPage] = useState(1);
   const [items, setItems] = useState<WagoSearchResult[]>([]);
   const [loading, setLoading] = useState(false);
@@ -67,13 +83,13 @@ export const BrowseView: React.FC<Props> = ({
     return () => clearTimeout(timer);
   }, [search]);
 
-  // Fetch when debounced search or category changes
+  // Fetch when debounced search, category, sourceFilter, or sortBy changes
   useEffect(() => {
     setPage(1);
     setItems([]);
     setHasMore(true);
-    fetchCatalog(1, true, debouncedSearch, category);
-  }, [debouncedSearch, category]);
+    fetchCatalog(1, true, debouncedSearch, category, sourceFilter, sortBy);
+  }, [debouncedSearch, category, sourceFilter, sortBy]);
 
   // Autocomplete debounce with request ID tracking
   useEffect(() => {
@@ -128,7 +144,9 @@ export const BrowseView: React.FC<Props> = ({
     targetPage: number,
     reset: boolean = false,
     searchQuery: string = debouncedSearch,
-    cat: string = category
+    cat: string = category,
+    src: string = sourceFilter,
+    sort: string = sortBy
   ) => {
     const currentReqId = ++requestIdRef.current;
     setLoading(true);
@@ -137,6 +155,8 @@ export const BrowseView: React.FC<Props> = ({
         page: targetPage,
         query: searchQuery.trim() ? searchQuery.trim() : null,
         category: cat === 'all' ? null : cat,
+        sourceFilter: src === 'all' ? null : src,
+        sortBy: sort,
       });
 
       // Ignore response if a newer request was dispatched
@@ -147,7 +167,16 @@ export const BrowseView: React.FC<Props> = ({
       if (results.length === 0) {
         setHasMore(false);
       } else {
-        setItems((prev) => (reset ? results : [...prev, ...results]));
+        setItems((prev) => {
+          if (reset) return results;
+          const existingSlugs = new Set(prev.map((i) => i.slug));
+          const uniqueNext = results.filter((r) => !existingSlugs.has(r.slug));
+          if (uniqueNext.length === 0) {
+            setHasMore(false);
+            return prev;
+          }
+          return [...prev, ...uniqueNext];
+        });
       }
     } catch (err) {
       if (currentReqId === requestIdRef.current) {
@@ -165,7 +194,7 @@ export const BrowseView: React.FC<Props> = ({
     if (loading || !hasMore) return;
     const nextPage = page + 1;
     setPage(nextPage);
-    fetchCatalog(nextPage, false, debouncedSearch, category);
+    fetchCatalog(nextPage, false, debouncedSearch, category, sourceFilter, sortBy);
   };
 
   const handleGithubSubmit = async (e: React.FormEvent) => {
@@ -190,6 +219,7 @@ export const BrowseView: React.FC<Props> = ({
     return installedAddons.some((a) => {
       if (a.wago_slug && norm(a.wago_slug) === cleanSlug) return true;
       if (a.repo && norm(a.repo) === cleanSlug) return true;
+      if (a.wowi_id && slug === `wowi:${a.wowi_id}`) return true;
       if (norm(a.id) === cleanSlug) return true;
       if (norm(a.name) === cleanName) return true;
 
@@ -246,6 +276,40 @@ export const BrowseView: React.FC<Props> = ({
               ))}
             </div>
           )}
+        </div>
+
+        {/* Source Filters & Sort Controls */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+            {SOURCE_FILTERS.map((sf) => (
+              <button
+                key={sf.id}
+                onClick={() => setSourceFilter(sf.id)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors border ${
+                  sourceFilter === sf.id
+                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                    : 'bg-[#0d0f15] text-slate-400 hover:text-white border-[#262c3d]'
+                }`}
+              >
+                {sf.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] text-slate-500 font-semibold">Sort:</span>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as 'relevance' | 'popularity' | 'updated')}
+              className="bg-[#0d0f15] border border-[#262c3d] rounded-lg px-2.5 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-amber-500"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {/* Categories Chips */}
@@ -307,7 +371,32 @@ export const BrowseView: React.FC<Props> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
         {items.map((addon) => {
           const installed = isAddonInstalled(addon.slug, addon.name);
-          const isBusy = installingId === `wago:${addon.slug}`;
+          const expectedId =
+            addon.slug.startsWith('github:') ||
+            addon.slug.startsWith('tukui:') ||
+            addon.slug.startsWith('wowi:')
+              ? addon.slug
+              : `wago:${addon.slug}`;
+          const isBusy = installingId === expectedId;
+
+          const detectedSource =
+            addon.source ||
+            (addon.slug.startsWith('github:')
+              ? 'github'
+              : addon.slug.startsWith('tukui:')
+              ? 'tukui'
+              : addon.slug.startsWith('wowi:')
+              ? 'wowi'
+              : 'wago');
+
+          const sourceBadge =
+            detectedSource === 'github'
+              ? { label: 'GitHub', cls: 'bg-purple-500/15 text-purple-300 border-purple-500/30' }
+              : detectedSource === 'wowi'
+              ? { label: 'WoWInterface', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
+              : detectedSource === 'tukui'
+              ? { label: 'Tukui', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' }
+              : { label: 'Wago', cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30' };
 
           return (
             <div
@@ -333,6 +422,11 @@ export const BrowseView: React.FC<Props> = ({
                     <h3 className="text-sm font-bold text-white group-hover:text-amber-400 transition-colors truncate">
                       {addon.name}
                     </h3>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${sourceBadge.cls}`}
+                    >
+                      {sourceBadge.label}
+                    </span>
                   </div>
 
                   <p className="text-xs text-slate-400 line-clamp-2">

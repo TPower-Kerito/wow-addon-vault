@@ -4,11 +4,14 @@ use reqwest::header::HeaderMap;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::config;
-use crate::models::{CatalogueEntry, GitHubEtagEntry, GitHubRateLimit, TukuiAddon};
+use crate::models::{
+    CatalogueEntry, GitHubEtagEntry, GitHubRateLimit, TukuiAddon, WowiFileListItem,
+};
 use crate::sources::CatalogueIndex;
 
 pub const CATALOGUE_MEM_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 pub const TUKUI_MEM_TTL: Duration = Duration::from_secs(15 * 60); // 15 minutes
+pub const WOWI_MEM_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
 
 pub struct CachedCatalogue {
     pub entries: Vec<CatalogueEntry>,
@@ -21,11 +24,18 @@ pub struct CachedTukui {
     pub fetched_at: Instant,
 }
 
+pub struct CachedWowi {
+    pub items: Vec<WowiFileListItem>,
+    pub fetched_at: Instant,
+}
+
 pub struct AppState {
     pub http: reqwest::Client,
     pub vault_lock: Mutex<()>,
     pub catalogue_cache: RwLock<Option<CachedCatalogue>>,
     pub tukui_cache: RwLock<Option<CachedTukui>>,
+    pub wowi_cache: RwLock<Option<CachedWowi>>,
+    pub wago_inertia_version: RwLock<Option<String>>,
     pub github_etag_cache: Mutex<HashMap<String, GitHubEtagEntry>>,
     pub github_rate_limit: RwLock<GitHubRateLimit>,
 }
@@ -47,6 +57,8 @@ impl AppState {
             vault_lock: Mutex::new(()),
             catalogue_cache: RwLock::new(None),
             tukui_cache: RwLock::new(None),
+            wowi_cache: RwLock::new(None),
+            wago_inertia_version: RwLock::new(None),
             github_etag_cache: Mutex::new(etag_map),
             github_rate_limit: RwLock::new(GitHubRateLimit::default()),
         }
@@ -131,6 +143,38 @@ impl AppState {
             addons,
             fetched_at: Instant::now(),
         });
+    }
+
+    pub async fn get_cached_wowi(&self) -> Option<Vec<WowiFileListItem>> {
+        let guard = self.wowi_cache.read().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.fetched_at.elapsed() < WOWI_MEM_TTL {
+                return Some(cached.items.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn set_cached_wowi(&self, items: Vec<WowiFileListItem>) {
+        let mut guard = self.wowi_cache.write().await;
+        *guard = Some(CachedWowi {
+            items,
+            fetched_at: Instant::now(),
+        });
+    }
+
+    pub async fn get_wago_version(&self) -> Option<String> {
+        self.wago_inertia_version.read().await.clone()
+    }
+
+    pub async fn set_wago_version(&self, version: String) {
+        let mut guard = self.wago_inertia_version.write().await;
+        *guard = Some(version);
+    }
+
+    pub async fn clear_wago_version(&self) {
+        let mut guard = self.wago_inertia_version.write().await;
+        *guard = None;
     }
 }
 

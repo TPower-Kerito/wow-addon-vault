@@ -19,7 +19,7 @@ export const LinkSourceModal: React.FC<Props> = ({
   onUpdateAddon,
   showToast,
 }) => {
-  const [source, setSource] = useState<'github' | 'wago' | 'tukui'>('github');
+  const [source, setSource] = useState<'github' | 'wago' | 'tukui' | 'wowi'>('github');
   const [target, setTarget] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,6 +33,9 @@ export const LinkSourceModal: React.FC<Props> = ({
       } else if (addon.source === 'tukui') {
         setSource('tukui');
         setTarget(addon.id.replace('tukui:', ''));
+      } else if (addon.source === 'wowi') {
+        setSource('wowi');
+        setTarget(addon.wowi_id || addon.id.replace('wowi:', ''));
       } else if (addon.source === 'wago') {
         setSource('wago');
         setTarget(addon.wago_slug || '');
@@ -82,6 +85,8 @@ export const LinkSourceModal: React.FC<Props> = ({
         return 'e.g. details or https://addons.wago.io/addons/details';
       case 'tukui':
         return 'e.g. elvui or elvui-extra';
+      case 'wowi':
+        return 'e.g. 3826 or https://www.wowinterface.com/downloads/info3826-CTMod.html';
     }
   };
 
@@ -118,14 +123,14 @@ export const LinkSourceModal: React.FC<Props> = ({
             <label className="text-xs font-semibold text-slate-300 block mb-2">
               Select Provider
             </label>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               <button
                 type="button"
                 onClick={() => {
                   setSource('github');
                   setError(null);
                 }}
-                className={`flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-semibold border transition-all ${
+                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-semibold border transition-all ${
                   source === 'github'
                     ? 'bg-purple-500/20 text-purple-300 border-purple-500/60 shadow-sm shadow-purple-500/20'
                     : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white hover:border-slate-600'
@@ -141,7 +146,7 @@ export const LinkSourceModal: React.FC<Props> = ({
                   setSource('wago');
                   setError(null);
                 }}
-                className={`flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-semibold border transition-all ${
+                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-semibold border transition-all ${
                   source === 'wago'
                     ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/60 shadow-sm shadow-cyan-500/20'
                     : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white hover:border-slate-600'
@@ -154,17 +159,33 @@ export const LinkSourceModal: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setSource('wowi');
+                  setError(null);
+                }}
+                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-semibold border transition-all ${
+                  source === 'wowi'
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/60 shadow-sm shadow-emerald-500/20'
+                    : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white hover:border-slate-600'
+                }`}
+              >
+                <Globe size={14} />
+                WoWI
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setSource('tukui');
                   setError(null);
                 }}
-                className={`flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-semibold border transition-all ${
+                className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-xl text-xs font-semibold border transition-all ${
                   source === 'tukui'
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/60 shadow-sm shadow-amber-500/20'
                     : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white hover:border-slate-600'
                 }`}
               >
                 <CheckCircle2 size={14} />
-                Tukui / ElvUI
+                Tukui
               </button>
             </div>
           </div>
@@ -176,6 +197,8 @@ export const LinkSourceModal: React.FC<Props> = ({
                 ? 'GitHub Repository (owner/repo or URL)'
                 : source === 'wago'
                 ? 'Wago Addon Slug or URL'
+                : source === 'wowi'
+                ? 'WoWInterface Addon ID or URL'
                 : 'Tukui Slug (e.g. elvui)'}
             </label>
             <input

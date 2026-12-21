@@ -226,6 +226,8 @@ async fn browse_addons(
     page: u32,
     query: Option<String>,
     category: Option<String>,
+    source_filter: Option<String>,
+    sort_by: Option<String>,
 ) -> Result<Vec<WagoSearchResult>, String> {
     let settings = {
         let _guard = state.vault_lock.lock().await;
@@ -239,6 +241,8 @@ async fn browse_addons(
         category,
         settings.github_token.as_deref(),
         Some(active_flavor),
+        source_filter.as_deref(),
+        sort_by.as_deref(),
     )
     .await
 }
@@ -285,7 +289,17 @@ async fn get_addon_details(
         }
     }
 
-    // 2. GitHub check
+    // 2. WoWInterface check
+    if clean_id.starts_with("wowi:") {
+        let wowi_id = clean_id.trim_start_matches("wowi:");
+        if let Ok(details) =
+            sources::fetch_wowi_details(state.inner(), wowi_id, Some(active_flavor)).await
+        {
+            return Ok(details);
+        }
+    }
+
+    // 3. GitHub check
     if clean_id.starts_with("github:") {
         let repo = clean_id.trim_start_matches("github:");
         if let Ok(gh) = sources::fetch_github_release(
@@ -406,6 +420,7 @@ async fn add_addon_from_github(
         source: "github".to_string(),
         repo: Some(gh.repo),
         wago_slug: None,
+        wowi_id: None,
         installed_version: None,
         latest_version: Some(gh.version),
         has_update: true,
@@ -441,6 +456,9 @@ async fn add_addon_from_wago(
     }
     if slug.starts_with("tukui:") {
         return add_addon_from_tukui(state, slug.trim_start_matches("tukui:").to_string()).await;
+    }
+    if slug.starts_with("wowi:") {
+        return add_addon_from_wowi(state, slug.trim_start_matches("wowi:").to_string()).await;
     }
     let active_flavor = {
         let _guard = state.vault_lock.lock().await;
@@ -481,6 +499,7 @@ async fn add_addon_from_tukui(
         source: "tukui".to_string(),
         repo: None,
         wago_slug: None,
+        wowi_id: None,
         installed_version: None,
         latest_version: Some(t.version),
         has_update: true,
@@ -493,6 +512,30 @@ async fn add_addon_from_tukui(
         release_channel: None,
         interface_versions: None,
     };
+
+    let _guard = state.vault_lock.lock().await;
+    let mut addons = config::load_addons_for_flavor(active_flavor);
+    if let Some(idx) = addons.iter().position(|a| a.id == addon.id) {
+        addons[idx] = addon.clone();
+    } else {
+        addons.push(addon.clone());
+    }
+    config::save_addons_for_flavor(active_flavor, &addons)?;
+
+    Ok(addon)
+}
+
+#[tauri::command]
+async fn add_addon_from_wowi(
+    state: tauri::State<'_, Arc<AppState>>,
+    id_or_url: String,
+) -> Result<Addon, String> {
+    let active_flavor = {
+        let _guard = state.vault_lock.lock().await;
+        let s = config::load_settings();
+        config::normalize_flavor_id(s.game_flavor.as_deref())
+    };
+    let addon = sources::fetch_wowi_addon(state.inner(), &id_or_url, Some(active_flavor)).await?;
 
     let _guard = state.vault_lock.lock().await;
     let mut addons = config::load_addons_for_flavor(active_flavor);
@@ -607,8 +650,33 @@ async fn link_addon_source(
             item.wago_slug = Some(slug.to_string());
             item.repo = None;
         }
+    } else if source == "wowi" {
+        let wowi_id = sources::parse_wowi_id(clean_target)?;
+
+        if let Ok(wowi) =
+            sources::fetch_wowi_addon(state.inner(), &wowi_id, Some(active_flavor)).await
+        {
+            item.name = wowi.name;
+            item.source = "wowi".to_string();
+            item.id = format!("wowi:{}", wowi_id);
+            item.wowi_id = Some(wowi_id);
+            item.repo = None;
+            item.wago_slug = None;
+            item.latest_version = wowi.latest_version.clone();
+            item.download_url = wowi.download_url;
+            item.image_url = wowi.image_url;
+            item.summary = wowi.summary;
+            item.updated_at = wowi.updated_at;
+            item.has_update = is_version_newer(item.installed_version.as_deref(), wowi.latest_version.as_deref());
+        } else {
+            item.source = "wowi".to_string();
+            item.id = format!("wowi:{}", wowi_id);
+            item.wowi_id = Some(wowi_id);
+            item.repo = None;
+            item.wago_slug = None;
+        }
     } else {
-        return Err("Invalid source type. Supported: github, wago, tukui".to_string());
+        return Err("Invalid source type. Supported: github, wago, tukui, wowi".to_string());
     }
 
     let _guard = state.vault_lock.lock().await;
@@ -651,6 +719,7 @@ async fn install_specific_version(
                 source: "wago".to_string(),
                 repo: None,
                 wago_slug: Some(clean_slug.to_string()),
+                wowi_id: None,
                 installed_version: None,
                 latest_version: Some(version.clone()),
                 has_update: true,
@@ -839,6 +908,25 @@ async fn install_or_update(
                 target.latest_version = Some(t.version);
                 target.download_url = Some(t.url);
             }
+        } else if target.source == "wowi" {
+            let wowi_id = target
+                .wowi_id
+                .clone()
+                .unwrap_or_else(|| target.id.trim_start_matches("wowi:").to_string());
+            match sources::fetch_wowi_addon(state.inner(), &wowi_id, Some(active_flavor)).await {
+                Ok(updated_wowi) => {
+                    target.latest_version = updated_wowi.latest_version;
+                    target.download_url = updated_wowi.download_url;
+                    if updated_wowi.updated_at.is_some() {
+                        target.updated_at = updated_wowi.updated_at;
+                    }
+                }
+                Err(err) => {
+                    if target.download_url.is_none() {
+                        return Err(format!("Could not fetch download file from WoWInterface: {}", err));
+                    }
+                }
+            }
         } else if target.source == "wago" {
             if let Some(slug) = &target.wago_slug {
                 match sources::fetch_wago_addon(state.inner(), slug, Some(active_flavor)).await {
@@ -954,6 +1042,25 @@ async fn check_all_updates(
                     addon.has_update = has_new;
                     if addon.image_url.is_none() && t.logo_url.is_some() {
                         addon.image_url = t.logo_url;
+                    }
+                }
+            } else if addon.source == "wowi" {
+                let wowi_id = addon
+                    .wowi_id
+                    .clone()
+                    .unwrap_or_else(|| addon.id.trim_start_matches("wowi:").to_string());
+                if let Ok(wowi_addon) =
+                    sources::fetch_wowi_addon(&app_state, &wowi_id, Some(flavor.as_str())).await
+                {
+                    let has_new = is_version_newer(
+                        addon.installed_version.as_deref(),
+                        wowi_addon.latest_version.as_deref(),
+                    ) && wowi_addon.download_url.is_some();
+                    addon.latest_version = wowi_addon.latest_version;
+                    addon.download_url = wowi_addon.download_url;
+                    addon.has_update = has_new;
+                    if addon.image_url.is_none() && wowi_addon.image_url.is_some() {
+                        addon.image_url = wowi_addon.image_url;
                     }
                 }
             } else if addon.source == "wago" {
@@ -1399,6 +1506,7 @@ pub fn run() {
             add_addon_from_github,
             add_addon_from_wago,
             add_addon_from_tukui,
+            add_addon_from_wowi,
             link_addon_source,
             install_specific_version,
             install_or_update,
@@ -1954,6 +2062,7 @@ mod tests {
             source: "github".to_string(),
             repo: Some("WeakAuras/WeakAuras2".to_string()),
             wago_slug: None,
+            wowi_id: None,
             installed_version: Some("5.19.0".to_string()),
             latest_version: Some("5.19.0".to_string()),
             has_update: false,
@@ -2046,6 +2155,7 @@ mod tests {
             source: "github".to_string(),
             repo: Some("owner/retail-only".to_string()),
             wago_slug: None,
+            wowi_id: None,
             installed_version: Some("1.0".to_string()),
             latest_version: Some("1.0".to_string()),
             has_update: false,
@@ -2066,6 +2176,7 @@ mod tests {
             source: "github".to_string(),
             repo: Some("owner/forever-only".to_string()),
             wago_slug: None,
+            wowi_id: None,
             installed_version: Some("1.60".to_string()),
             latest_version: Some("1.60".to_string()),
             has_update: false,
@@ -2129,5 +2240,208 @@ mod tests {
         let err = sources::match_release_json_asset_strict(&retail_only_meta, &zip_assets, "forever");
         assert!(err.is_err());
         assert!(err.unwrap_err().contains("No compatible WoW Forever build"));
+    }
+
+    #[tokio::test]
+    async fn test_wago_inertia_version_extraction_and_409_refresh_state() {
+        // 1. Inertia v2 <script data-page="app" type="application/json"> format (live verified)
+        let html_v2 = r#"<html><body><script data-page="app" type="application/json">{"component":"Home","version":"f282405488c6a11fe591d99bb096b870","props":{}}</script></body></html>"#;
+        assert_eq!(
+            sources::extract_wago_inertia_version(html_v2).as_deref(),
+            Some("f282405488c6a11fe591d99bb096b870")
+        );
+
+        // 2. Legacy Inertia v1 attribute fallback
+        let html_v1 = r#"<div id="app" data-page="{&quot;version&quot;:&quot;legacy1234&quot;,&quot;props&quot;:{}}"></div>"#;
+        assert_eq!(
+            sources::extract_wago_inertia_version(html_v1).as_deref(),
+            Some("legacy1234")
+        );
+
+        // 3. Structured Wago JSON addon item parsing (live verified schema)
+        let item_json = serde_json::json!({
+            "slug": "raiderio-mythic-plus-raid-progress-and-recruitment",
+            "display_name": "Raider.IO Mythic Plus",
+            "summary": "Mythic+ scores and raid progress",
+            "thumbnail_image": "https://cdn.wago.io/thumbnails/example.jpg",
+            "updated": "Dec 21, 2026",
+            "downloads": 7997480,
+            "owner": "TheFakeJah"
+        });
+        let parsed = sources::parse_wago_addon_item(&item_json).unwrap();
+        assert_eq!(parsed.name, "Raider.IO Mythic Plus");
+        assert_eq!(parsed.source.as_deref(), Some("wago"));
+        assert_eq!(parsed.download_count, Some(7997480));
+        assert_eq!(parsed.downloads.as_deref(), Some("8.0M"));
+        assert_eq!(
+            parsed.image_url.as_deref(),
+            Some("https://cdn.wago.io/thumbnails/example.jpg")
+        );
+
+        // 4. AppState version cache invalidation (409 Conflict flow)
+        let state = AppState::new();
+        assert!(state.get_wago_version().await.is_none());
+        state.set_wago_version("stale_hash".to_string()).await;
+        assert_eq!(state.get_wago_version().await.as_deref(), Some("stale_hash"));
+        state.clear_wago_version().await;
+        assert!(state.get_wago_version().await.is_none());
+        state.set_wago_version("f282405488c6a11fe591d99bb096b870".to_string()).await;
+        assert_eq!(
+            state.get_wago_version().await.as_deref(),
+            Some("f282405488c6a11fe591d99bb096b870")
+        );
+    }
+
+    #[test]
+    fn test_wowi_url_id_parser_deserialization_and_scanner_matching() {
+        // URL & ID parsing
+        assert_eq!(sources::parse_wowi_id("3826").unwrap(), "3826");
+        assert_eq!(sources::parse_wowi_id("wowi:3826").unwrap(), "3826");
+        assert_eq!(
+            sources::parse_wowi_id("https://www.wowinterface.com/downloads/info3826-CTMod.html").unwrap(),
+            "3826"
+        );
+        assert_eq!(
+            sources::parse_wowi_id("https://www.wowinterface.com/downloads/fileinfo.php?id=24766").unwrap(),
+            "24766"
+        );
+        assert_eq!(
+            sources::parse_wowi_id("https://api.mmoui.com/v4/game/WOW/filedetails/3826.json").unwrap(),
+            "3826"
+        );
+        assert!(sources::parse_wowi_id("").is_err());
+        assert!(sources::parse_wowi_id("https://example.com/nope").is_err());
+
+        // Live-verified filelist.json & filedetails.json deserialization
+        let filelist_sample = r#"[{
+            "id": 3826,
+            "categoryId": 19,
+            "version": "11.0.2.3",
+            "lastUpdate": 1724089877000,
+            "addonStatus": "Live",
+            "title": "CTMod",
+            "author": "DahkCeles",
+            "fileInfoUri": "https://www.wowinterface.com/downloads/info3826-CTMod.html",
+            "downloads": 598831,
+            "downloadsMonthly": 105,
+            "favorites": 695,
+            "gameVersions": ["11.0.2", "4.4.0", "1.15.2"],
+            "addons": [{"path": "CT_Core", "addOnVersion": "11.0.2.3", "apiVersion": "110002"}]
+        }]"#;
+        let items: Vec<models::WowiFileListItem> = serde_json::from_str(filelist_sample).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 3826);
+        assert!(sources::wowi_supports_flavor(&items[0].game_versions, "retail"));
+        assert!(sources::wowi_supports_flavor(&items[0].game_versions, "classic_era"));
+        assert!(!sources::wowi_supports_flavor(&items[0].game_versions, "forever"));
+
+        let details_sample = r#"[{
+            "id": 3826,
+            "version": "11.0.2.3",
+            "lastUpdate": 1724089877000,
+            "downloadUri": "https://cdn.wowinterface.com/downloads/getfile.php?id=3826&minion",
+            "title": "CTMod",
+            "author": "DahkCeles",
+            "description": "[B]CTMod[/B] description",
+            "downloads": 598831,
+            "images": [{"thumbUrl": "https://cdn-wow.mmoui.com/preview/tiny/pvw29.jpg", "imageUrl": "https://cdn-wow.mmoui.com/preview/pvw29.jpg"}]
+        }]"#;
+        let details: Vec<models::WowiFileDetails> = serde_json::from_str(details_sample).unwrap();
+        assert_eq!(details[0].title, "CTMod");
+        assert_eq!(
+            sources::strip_bbcode(details[0].description.as_deref().unwrap()),
+            "CTMod description"
+        );
+
+        // Scanner auto-matching via X-WoWI-ID
+        let scanned = vec![ScannedAddon {
+            folder_name: "CT_Core".to_string(),
+            folders: vec!["CT_Core".to_string()],
+            title: "CTMod".to_string(),
+            version: "11.0.2.3".to_string(),
+            author: "DahkCeles".to_string(),
+            notes: None,
+            wago_id: None,
+            curse_id: None,
+            wowi_id: Some("3826".to_string()),
+            tukui_id: None,
+            interface_versions: vec!["110002".to_string()],
+        }];
+        let converted = scanner::convert_scanned_to_addons(scanned);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].source, "wowi");
+        assert_eq!(converted[0].id, "wowi:3826");
+        assert_eq!(converted[0].wowi_id.as_deref(), Some("3826"));
+    }
+
+    #[test]
+    fn test_unified_search_deduplication_and_ranking() {
+        let items = vec![
+            // Duplicate #1: Plater on GitHub (no icon, no download count)
+            WagoSearchResult {
+                name: "Plater Nameplates".to_string(),
+                summary: "Open source addon on GitHub: Tercioo/Plater-Nameplates".to_string(),
+                slug: "github:Tercioo/Plater-Nameplates".to_string(),
+                author: "Tercioo".to_string(),
+                image_url: None,
+                downloads: Some("GitHub".to_string()),
+                updated_at: None,
+                source: Some("github".to_string()),
+                download_count: None,
+                flavor_compatible: Some(true),
+            },
+            // Duplicate #2: Plater on Wago (richer: icon + 5M downloads)
+            WagoSearchResult {
+                name: "Plater Nameplates".to_string(),
+                summary: "Highly customizable nameplate addon".to_string(),
+                slug: "plater-nameplates".to_string(),
+                author: "Terciob".to_string(),
+                image_url: Some("https://cdn.wago.io/plater.png".to_string()),
+                downloads: Some("5.0M".to_string()),
+                updated_at: Some("2026-12-20".to_string()),
+                source: Some("wago".to_string()),
+                download_count: Some(5_000_000),
+                flavor_compatible: Some(true),
+            },
+            // WoWInterface entry
+            WagoSearchResult {
+                name: "CTMod".to_string(),
+                summary: "Classic UI suite".to_string(),
+                slug: "wowi:3826".to_string(),
+                author: "DahkCeles".to_string(),
+                image_url: None,
+                downloads: Some("598.8K".to_string()),
+                updated_at: Some("2026-12-10".to_string()),
+                source: Some("wowi".to_string()),
+                download_count: Some(598_831),
+                flavor_compatible: Some(true),
+            },
+            // Tukui entry
+            WagoSearchResult {
+                name: "ElvUI".to_string(),
+                summary: "Complete UI replacement".to_string(),
+                slug: "tukui:elvui".to_string(),
+                author: "Elv".to_string(),
+                image_url: Some("https://storage.tukui.org/ElvUI-Logo.png".to_string()),
+                downloads: Some("Tukui Official".to_string()),
+                updated_at: Some("2026-12-21".to_string()),
+                source: Some("tukui".to_string()),
+                download_count: Some(500_000),
+                flavor_compatible: Some(true),
+            },
+        ];
+
+        // Deduplicated from 4 -> 3; Plater keeps the richer Wago entry
+        let ranked = sources::deduplicate_and_rank_results(items.clone(), "plater", "relevance");
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0].name, "Plater Nameplates");
+        assert_eq!(ranked[0].source.as_deref(), Some("wago"));
+        assert!(ranked[0].image_url.is_some());
+
+        // Popularity sort puts 5M > 598.8K > 500K
+        let by_pop = sources::deduplicate_and_rank_results(items, "", "popularity");
+        assert_eq!(by_pop[0].name, "Plater Nameplates");
+        assert_eq!(by_pop[1].name, "CTMod");
+        assert_eq!(by_pop[2].name, "ElvUI");
     }
 }

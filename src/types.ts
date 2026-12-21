@@ -25,9 +25,10 @@ export interface Addon {
   id: string;
   name: string;
   author: string;
-  source: 'github' | 'wago' | 'tukui' | string;
+  source: 'github' | 'wago' | 'tukui' | 'wowi' | 'local' | string;
   repo?: string | null;
   wago_slug?: string | null;
+  wowi_id?: string | null;
   installed_version?: string | null;
   latest_version?: string | null;
   has_update: boolean;
@@ -89,6 +90,9 @@ export interface WagoSearchResult {
   image_url?: string | null;
   downloads?: string | null;
   updated_at?: string | null;
+  source?: 'wago' | 'github' | 'wowi' | 'tukui' | string | null;
+  download_count?: number | null;
+  flavor_compatible?: boolean | null;
 }
 
 export interface ScannedAddon {

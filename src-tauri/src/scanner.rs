@@ -503,6 +503,7 @@ pub fn convert_scanned_to_addons_with_catalogue(
         let mut matched_id = format!("local:{}", s.folder_name);
         let mut matched_repo = None;
         let mut matched_wago_slug = s.wago_id.clone();
+        let mut matched_wowi_id = s.wowi_id.clone();
         let mut matched_image = None;
         let mut matched_summary = s.notes.clone();
 
@@ -522,15 +523,28 @@ pub fn convert_scanned_to_addons_with_catalogue(
             matched_id = "tukui:tukui".to_string();
             matched_image = Some("https://storage.tukui.org/Tukui-Logo.png".to_string());
         } else if let Some(idx) = index {
-            // 2. Lookup in Open GitHub Catalogue
+            // 2. Lookup in Open GitHub Catalogue (by curse_id, wago_id, wowi_id, folder, or title)
             if let Some(entry) = idx
-                .lookup(s.curse_id.as_deref(), s.wago_id.as_deref(), &s.folder_name)
-                .or_else(|| idx.lookup(s.curse_id.as_deref(), s.wago_id.as_deref(), &s.title))
+                .lookup_full(
+                    s.curse_id.as_deref(),
+                    s.wago_id.as_deref(),
+                    s.wowi_id.as_deref(),
+                    &s.folder_name,
+                )
+                .or_else(|| {
+                    idx.lookup_full(
+                        s.curse_id.as_deref(),
+                        s.wago_id.as_deref(),
+                        s.wowi_id.as_deref(),
+                        &s.title,
+                    )
+                })
             {
                 matched_source = "github".to_string();
                 matched_id = format!("github:{}", entry.full_name);
                 matched_repo = Some(entry.full_name.clone());
                 matched_wago_slug = entry.wago_id.clone().or_else(|| s.wago_id.clone());
+                matched_wowi_id = entry.wowi_id.clone().or_else(|| s.wowi_id.clone());
                 if matched_summary.is_none() || matched_summary.as_deref() == Some("") {
                     matched_summary = entry.description.clone();
                 }
@@ -556,6 +570,14 @@ pub fn convert_scanned_to_addons_with_catalogue(
                 matched_source = "wago".to_string();
                 matched_id = format!("wago:{}", wid);
                 matched_wago_slug = Some(wid.clone());
+            } else if let Some(wowi) = &s.wowi_id {
+                let clean_wowi = wowi.trim();
+                if !clean_wowi.is_empty() && clean_wowi != "0" {
+                    matched_source = "wowi".to_string();
+                    matched_id = format!("wowi:{}", clean_wowi);
+                    matched_wowi_id = Some(clean_wowi.to_string());
+                }
+                matched_wago_slug = None;
             } else {
                 matched_wago_slug = None;
             }
@@ -574,6 +596,7 @@ pub fn convert_scanned_to_addons_with_catalogue(
             source: matched_source,
             repo: matched_repo,
             wago_slug: matched_wago_slug,
+            wowi_id: matched_wowi_id,
             installed_version: Some(s.version.clone()),
             latest_version: Some(s.version),
             has_update: false,

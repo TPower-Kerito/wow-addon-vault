@@ -360,13 +360,19 @@ export function App() {
       return;
     }
 
-    setInstallingId(slug.startsWith('github:') || slug.startsWith('tukui:') ? slug : `wago:${slug}`);
+    const normalizedId =
+      slug.startsWith('github:') || slug.startsWith('tukui:') || slug.startsWith('wowi:')
+        ? slug
+        : `wago:${slug}`;
+    setInstallingId(normalizedId);
     try {
       let added: Addon;
       if (slug.startsWith('github:')) {
         added = await invoke<Addon>('add_addon_from_github', { repo: slug.replace('github:', '') });
       } else if (slug.startsWith('tukui:')) {
         added = await invoke<Addon>('add_addon_from_tukui', { slug: slug.replace('tukui:', '') });
+      } else if (slug.startsWith('wowi:')) {
+        added = await invoke<Addon>('add_addon_from_wowi', { idOrUrl: slug.replace('wowi:', '') });
       } else {
         added = await invoke<Addon>('add_addon_from_wago', { slug });
       }

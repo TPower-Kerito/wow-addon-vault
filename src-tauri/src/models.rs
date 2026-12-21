@@ -47,9 +47,11 @@ pub struct Addon {
     pub id: String,
     pub name: String,
     pub author: String,
-    pub source: String, // "github" or "wago"
+    pub source: String, // "github", "wago", "tukui", "wowi", or "local"
     pub repo: Option<String>,
     pub wago_slug: Option<String>,
+    #[serde(default)]
+    pub wowi_id: Option<String>,
     pub installed_version: Option<String>,
     pub latest_version: Option<String>,
     pub has_update: bool,
@@ -102,6 +104,12 @@ pub struct WagoSearchResult {
     pub image_url: Option<String>,
     pub downloads: Option<String>,
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub download_count: Option<u64>,
+    #[serde(default)]
+    pub flavor_compatible: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,4 +186,80 @@ pub struct GitHubRateLimit {
     pub limit: Option<u32>,
     pub reset_at: Option<i64>,
     pub authenticated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WowiAddonEntry {
+    pub path: Option<String>,
+    pub add_on_version: Option<String>,
+    pub api_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WowiFileListItem {
+    pub id: u64,
+    #[serde(default)]
+    pub category_id: Option<u64>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub last_update: Option<i64>,
+    #[serde(default)]
+    pub addon_status: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub file_info_uri: Option<String>,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub downloads_monthly: u64,
+    #[serde(default)]
+    pub favorites: u64,
+    #[serde(default)]
+    pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub addons: Vec<WowiAddonEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WowiImage {
+    pub thumb_url: Option<String>,
+    pub image_url: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WowiFileDetails {
+    pub id: u64,
+    #[serde(default)]
+    pub category_id: Option<u64>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub last_update: Option<i64>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub download_uri: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub change_log: Option<String>,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub favorites: u64,
+    #[serde(default)]
+    pub images: Vec<WowiImage>,
 }
