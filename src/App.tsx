@@ -16,6 +16,7 @@ import { AddonDetailsView } from './components/AddonDetailsView';
 import { SettingsModal } from './components/SettingsModal';
 import { ScanImportModal } from './components/ScanImportModal';
 import { SharePackModal } from './components/SharePackModal';
+import { ConfirmDialog } from './components/ConfirmDialog';
 import { AlertTriangle, Sparkles, Loader2, Download } from 'lucide-react';
 
 export function App() {
@@ -35,6 +36,8 @@ export function App() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updatingAll, setUpdatingAll] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [queuedIds, setQueuedIds] = useState<Set<string>>(new Set());
+  const [failedIds, setFailedIds] = useState<Record<string, string>>({});
 
   // Selected addon for details page
   const [selectedDetails, setSelectedDetails] = useState<AddonDetails | null>(null);
@@ -50,7 +53,20 @@ export function App() {
 
   // Settings modal
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [notification, setNotification] = useState<string | null>(null);
+  const [notification, setNotification] = useState<{ msg: string; type: 'info' | 'error' } | null>(
+    null
+  );
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // In-app Confirm Dialog
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
+
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null);
   const [updatingApp, setUpdatingApp] = useState(false);
   const [updateAppError, setUpdateAppError] = useState<string | null>(null);
@@ -89,6 +105,7 @@ export function App() {
       const loadedAddons = await invoke<Addon[]>('get_addons');
       setAddons(loadedAddons);
 
+      let effectiveSettings = loadedSettings;
       let effectivePath = loadedSettings.wow_path;
 
       if (!effectivePath || !effectivePath.trim()) {
@@ -98,6 +115,7 @@ export function App() {
             settings: { ...loadedSettings, wow_root_path: detected },
           });
           setSettings(saved);
+          effectiveSettings = saved;
           effectivePath = saved.wow_path;
           const refreshedFlavors = await invoke<FlavorInfo[]>('get_detected_flavors');
           setDetectedFlavors(refreshedFlavors);
@@ -106,20 +124,24 @@ export function App() {
         }
       }
 
-      // Auto-check for addon updates on startup
+      // Auto-check for addon updates on startup using freshly loaded settings (no stale closure)
       if (loadedAddons.length > 0 && effectivePath && effectivePath.trim()) {
-        executeCheckUpdates(Boolean(loadedSettings.auto_update_addons), true);
+        executeCheckUpdates(Boolean(effectiveSettings.auto_update_addons), true, effectiveSettings);
       }
     } catch (err) {
       console.error('Error loading initial data:', err);
     }
   };
 
-  const showToast = (msg: string) => {
-    setNotification(msg);
-    setTimeout(() => {
+  const showToast = (msg: string, type: 'info' | 'error' = 'info') => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setNotification({ msg, type });
+    toastTimerRef.current = setTimeout(() => {
       setNotification(null);
-    }, 4500);
+      toastTimerRef.current = null;
+    }, type === 'error' ? 6000 : 4500);
   };
 
   const handleSaveSettings = async (newSettings: Settings) => {
@@ -135,9 +157,10 @@ export function App() {
       if (seq !== flavorSwitchSeqRef.current) return;
       setDetectedFlavors(flavors);
       setAddons(flavorAddons);
+      setFailedIds({});
       showToast('Settings saved successfully!');
     } catch (err: any) {
-      alert(`Failed to save settings: ${err}`);
+      showToast(`Failed to save settings: ${err}`, 'error');
     }
   };
 
@@ -204,7 +227,7 @@ export function App() {
         showToast('No addon folders found in Interface/AddOns.');
       }
     } catch (err: any) {
-      alert(`Scan error: ${err}`);
+      showToast(`Scan error: ${err}`, 'error');
     } finally {
       setScanningDisk(false);
     }
@@ -216,7 +239,7 @@ export function App() {
       setAddons(updated);
       showToast(`Imported ${selected.length} addons into your Vault without downloading! 🛡️`);
     } catch (err: any) {
-      alert(`Failed to import addons: ${err}`);
+      showToast(`Failed to import addons: ${err}`, 'error');
     }
   };
 
@@ -226,8 +249,64 @@ export function App() {
     return Boolean(a.has_update);
   };
 
-  const executeCheckUpdates = async (autoUpdateIfFound = false, isBackground = false) => {
+  // Sequential CurseForge-style batch update queue (prevents concurrent vault collisions)
+  const runBatchUpdateQueue = async (ids: string[], label = 'Updates') => {
+    const uniqueIds = Array.from(new Set(ids));
+    if (uniqueIds.length === 0) return;
+
     const seq = flavorSwitchSeqRef.current;
+    setUpdatingAll(true);
+    setQueuedIds(new Set(uniqueIds));
+    let succeeded = 0;
+    let failed = 0;
+
+    for (const id of uniqueIds) {
+      if (seq !== flavorSwitchSeqRef.current) break;
+
+      setQueuedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      setInstallingId(id);
+      setFailedIds((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+
+      try {
+        const updated = await invoke<Addon>('install_or_update', { addonId: id });
+        if (seq !== flavorSwitchSeqRef.current) break;
+        setAddons((prev) => prev.map((a) => (a.id === id ? updated : a)));
+        succeeded++;
+      } catch (err: any) {
+        failed++;
+        const msg = typeof err === 'string' ? err : 'Update failed';
+        setFailedIds((prev) => ({ ...prev, [id]: msg }));
+      }
+    }
+
+    if (seq === flavorSwitchSeqRef.current) {
+      setInstallingId(null);
+      setQueuedIds(new Set());
+      setUpdatingAll(false);
+      if (failed === 0) {
+        showToast(`${label} completed for ${succeeded} addon(s)! 🎉`);
+      } else {
+        showToast(`${label}: ${succeeded} updated, ${failed} failed (hover Retry for details).`, 'error');
+      }
+    }
+  };
+
+  const executeCheckUpdates = async (
+    autoUpdateIfFound = false,
+    isBackground = false,
+    overrideSettings?: Settings
+  ) => {
+    const seq = flavorSwitchSeqRef.current;
+    const effectiveSettings = overrideSettings || settings;
     setCheckingUpdates(true);
     try {
       const refreshed = await invoke<Addon[]>('check_all_updates');
@@ -237,21 +316,12 @@ export function App() {
       const count = toUpdate.length;
 
       if (count > 0) {
-        if (autoUpdateIfFound && settings.wow_path && settings.wow_path.trim()) {
-          showToast(`Auto-Update: Updating ${count} addon(s) in background... 🚀`);
-          setUpdatingAll(true);
-          for (const addon of toUpdate) {
-            setInstallingId(addon.id);
-            try {
-              const updated = await invoke<Addon>('install_or_update', { addonId: addon.id });
-              setAddons((prev) => prev.map((a) => (a.id === addon.id ? updated : a)));
-            } catch (err) {
-              console.error(`Auto-update failed for ${addon.name}`, err);
-            }
-          }
-          setInstallingId(null);
-          setUpdatingAll(false);
-          showToast(`Auto-Update completed for ${count} addon(s)! ✨`);
+        if (autoUpdateIfFound && effectiveSettings.wow_path && effectiveSettings.wow_path.trim()) {
+          showToast(`Auto-Update: Queuing ${count} addon(s)... 🚀`);
+          await runBatchUpdateQueue(
+            toUpdate.map((a) => a.id),
+            'Auto-Update'
+          );
         } else {
           showToast(`Found ${count} addon update${count > 1 ? 's' : ''}!`);
         }
@@ -260,10 +330,12 @@ export function App() {
       }
     } catch (err: any) {
       if (!isBackground) {
-        showToast(`Error checking updates: ${err}`);
+        showToast(`Error checking updates: ${err}`, 'error');
       }
     } finally {
-      setCheckingUpdates(false);
+      if (seq === flavorSwitchSeqRef.current) {
+        setCheckingUpdates(false);
+      }
     }
   };
 
@@ -298,24 +370,32 @@ export function App() {
     }
 
     setInstallingId(id);
+    setFailedIds((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     try {
       const updated = await invoke<Addon>('install_or_update', { addonId: id });
       setAddons((prev) => prev.map((a) => (a.id === id ? updated : a)));
       showToast(`Installed ${updated.name} successfully! ✨`);
     } catch (err: any) {
-      alert(`Installation error: ${err}`);
+      const msg = typeof err === 'string' ? err : 'Installation failed';
+      setFailedIds((prev) => ({ ...prev, [id]: msg }));
+      showToast(`Installation error: ${msg}`, 'error');
     } finally {
       setInstallingId(null);
     }
   };
 
-  const handleSelectAddon = async (slug: string) => {
+  const handleSelectAddon = async (slugOrId: string) => {
     setLoadingDetails(true);
     try {
-      const details = await invoke<AddonDetails>('get_addon_details', { slugOrId: slug });
+      const details = await invoke<AddonDetails>('get_addon_details', { slugOrId });
       setSelectedDetails(details);
     } catch (err: any) {
-      alert(`Could not load addon details: ${err}`);
+      showToast(`Could not load addon details: ${err}`, 'error');
     } finally {
       setLoadingDetails(false);
     }
@@ -348,7 +428,7 @@ export function App() {
 
       showToast(`Installed ${selectedDetails.name} (${version})! 🎉`);
     } catch (err: any) {
-      alert(`Error installing version: ${err}`);
+      showToast(`Error installing version: ${err}`, 'error');
     } finally {
       setInstallingId(null);
     }
@@ -391,7 +471,7 @@ export function App() {
 
       showToast(`Installed ${updated.name} successfully! ✨`);
     } catch (err: any) {
-      alert(`Quick install error: ${err}`);
+      showToast(`Quick install error: ${err}`, 'error');
     } finally {
       setInstallingId(null);
     }
@@ -421,7 +501,7 @@ export function App() {
 
       showToast(`Installed ${installed.name} from GitHub! 🐙`);
     } catch (err: any) {
-      alert(`GitHub install error: ${err}`);
+      showToast(`GitHub install error: ${err}`, 'error');
     } finally {
       setInstallingId(null);
     }
@@ -436,19 +516,18 @@ export function App() {
     const toUpdate = addons.filter(isAddonUpdatable);
     if (toUpdate.length === 0) return;
 
-    setUpdatingAll(true);
-    for (const addon of toUpdate) {
-      setInstallingId(addon.id);
-      try {
-        const updated = await invoke<Addon>('install_or_update', { addonId: addon.id });
-        setAddons((prev) => prev.map((a) => (a.id === addon.id ? updated : a)));
-      } catch (err) {
-        console.error(`Failed to update ${addon.name}`, err);
-      }
+    await runBatchUpdateQueue(
+      toUpdate.map((a) => a.id),
+      'Update All'
+    );
+  };
+
+  const handleBatchUpdate = async (ids: string[]) => {
+    if (!settings.wow_path || !settings.wow_path.trim()) {
+      setIsSettingsOpen(true);
+      return;
     }
-    setInstallingId(null);
-    setUpdatingAll(false);
-    showToast('All updates completed! 🎉');
+    await runBatchUpdateQueue(ids, 'Selected Updates');
   };
 
   const handleDelete = async (id: string) => {
@@ -457,7 +536,7 @@ export function App() {
       setAddons((prev) => prev.filter((a) => a.id !== id));
       showToast('Addon uninstalled from vault and game folder.');
     } catch (err: any) {
-      alert(`Delete error: ${err}`);
+      showToast(`Delete error: ${err}`, 'error');
     }
   };
 
@@ -469,7 +548,7 @@ export function App() {
     try {
       await invoke('open_addons_folder');
     } catch (err: any) {
-      alert(`Could not open folder: ${err}`);
+      showToast(`Could not open folder: ${err}`, 'error');
     }
   };
 
@@ -481,9 +560,19 @@ export function App() {
     <div className="min-h-screen bg-[#0d0f15] text-slate-100 flex flex-col font-sans select-none">
       {/* Toast Notification */}
       {notification && (
-        <div className="fixed bottom-6 right-6 z-50 bg-[#161922] border border-amber-500/40 text-amber-300 text-xs font-semibold px-4 py-3 rounded-xl shadow-2xl shadow-black/80 flex items-center gap-2 animate-in slide-in-from-bottom-3 duration-200">
-          <Sparkles size={15} className="text-amber-400" />
-          {notification}
+        <div
+          className={`fixed bottom-6 right-6 z-50 bg-[#161922] border text-xs font-semibold px-4 py-3 rounded-xl shadow-2xl shadow-black/80 flex items-center gap-2 animate-in slide-in-from-bottom-3 duration-200 max-w-md ${
+            notification.type === 'error'
+              ? 'border-rose-500/50 text-rose-300'
+              : 'border-amber-500/40 text-amber-300'
+          }`}
+        >
+          {notification.type === 'error' ? (
+            <AlertTriangle size={15} className="text-rose-400 shrink-0" />
+          ) : (
+            <Sparkles size={15} className="text-amber-400 shrink-0" />
+          )}
+          <span>{notification.msg}</span>
         </div>
       )}
 
@@ -604,7 +693,10 @@ export function App() {
                 addons={addons}
                 gameFlavor={gameFlavor}
                 installingId={installingId}
+                queuedIds={queuedIds}
+                failedIds={failedIds}
                 onInstallOrUpdate={handleInstallOrUpdate}
+                onBatchUpdate={handleBatchUpdate}
                 onDelete={handleDelete}
                 onOpenAddModal={() => setActiveTab('browse')}
                 onSelectAddon={handleSelectAddon}
@@ -617,6 +709,7 @@ export function App() {
                 updatingAll={updatingAll}
                 autoUpdateEnabled={Boolean(settings.auto_update_addons)}
                 onToggleAutoUpdate={handleToggleAutoUpdate}
+                onRequestConfirm={(opts) => setConfirmState(opts)}
                 showToast={showToast}
               />
             ) : (
@@ -666,6 +759,7 @@ export function App() {
         isOpen={isSharePackOpen}
         onClose={() => setIsSharePackOpen(false)}
         installedAddons={addons}
+        activeFlavor={gameFlavor}
         onAddonsUpdated={async () => {
           try {
             const refreshed = await invoke<Addon[]>('get_addons');
@@ -675,6 +769,20 @@ export function App() {
           }
         }}
         showToast={showToast}
+      />
+
+      <ConfirmDialog
+        isOpen={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel}
+        danger={confirmState?.danger}
+        onConfirm={() => {
+          const fn = confirmState?.onConfirm;
+          setConfirmState(null);
+          if (fn) fn();
+        }}
+        onCancel={() => setConfirmState(null)}
       />
     </div>
   );

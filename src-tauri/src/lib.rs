@@ -6,6 +6,7 @@ pub mod scanner;
 pub mod state;
 
 use std::sync::Arc;
+use tauri_plugin_opener::OpenerExt;
 use models::{
     Addon, AddonDetails, AddonVersion, AppUpdateInfo, FlavorInfo, GitHubRateLimit, ScannedAddon,
     Settings, WagoSearchResult,
@@ -1128,7 +1129,7 @@ async fn delete_addon(
 }
 
 #[tauri::command]
-fn open_addons_folder() -> Result<(), String> {
+fn open_addons_folder(app: tauri::AppHandle) -> Result<(), String> {
     let settings = config::load_settings();
     let active_wow_path = config::resolve_active_wow_path(&settings);
     if active_wow_path.trim().is_empty() {
@@ -1142,19 +1143,15 @@ fn open_addons_folder() -> Result<(), String> {
         p.join("Interface").join("AddOns")
     };
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(target)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    app.opener()
+        .open_path(target.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("Failed to open AddOns folder: {}", e))?;
 
     Ok(())
 }
 
 #[tauri::command]
-fn open_addon_folder(addon_id: String) -> Result<(), String> {
+fn open_addon_folder(app: tauri::AppHandle, addon_id: String) -> Result<(), String> {
     let settings = config::load_settings();
     let active_flavor = config::normalize_flavor_id(settings.game_flavor.as_deref());
     let active_wow_path = config::resolve_active_wow_path(&settings);
@@ -1186,13 +1183,9 @@ fn open_addon_folder(addon_id: String) -> Result<(), String> {
         base_dir
     };
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(target)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
+    app.opener()
+        .open_path(target.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("Failed to open addon folder: {}", e))?;
 
     Ok(())
 }
@@ -1462,15 +1455,27 @@ async fn install_app_update(
     Ok(())
 }
 
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", &url])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+pub fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty.".to_string());
     }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid URL format.".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed.to_string()),
+        scheme => Err(format!(
+            "Blocked unsafe URL scheme '{}': only http:// and https:// are allowed.",
+            scheme
+        )),
+    }
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+    app.opener()
+        .open_url(&validated, None::<&str>)
+        .map_err(|e| format!("Failed to open URL: {}", e))?;
     Ok(())
 }
 
@@ -1487,6 +1492,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(Arc::new(AppState::new()))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
@@ -2443,5 +2449,18 @@ mod tests {
         assert_eq!(by_pop[0].name, "Plater Nameplates");
         assert_eq!(by_pop[1].name, "CTMod");
         assert_eq!(by_pop[2].name, "ElvUI");
+    }
+
+    #[test]
+    fn test_validate_external_url_scheme_blocking() {
+        assert!(validate_external_url("https://github.com/WeakAuras/WeakAuras2").is_ok());
+        assert!(validate_external_url("http://www.wowinterface.com/downloads/info3826.html").is_ok());
+
+        // Block dangerous / non-http(s) schemes
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_url("cmd:///c/calc").is_err());
+        assert!(validate_external_url("data:text/html,<script>alert(1)</script>").is_err());
+        assert!(validate_external_url("").is_err());
     }
 }

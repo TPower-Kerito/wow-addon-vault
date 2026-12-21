@@ -62,10 +62,6 @@ export const BrowseView: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [hasMore, setHasMore] = useState(true);
 
-  // Suggestions state
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [showSuggestions, setShowSuggestions] = useState(false);
-
   // GitHub Accordion state
   const [showGithubBox, setShowGithubBox] = useState(false);
   const [githubInput, setGithubInput] = useState('');
@@ -73,9 +69,8 @@ export const BrowseView: React.FC<Props> = ({
 
   const loaderRef = useRef<HTMLDivElement>(null);
   const requestIdRef = useRef(0);
-  const suggestReqIdRef = useRef(0);
 
-  // Debounce search input (300ms) to prevent race conditions while typing
+  // Single debounced search (300ms) to avoid duplicate backend/API requests per keystroke
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(search);
@@ -90,37 +85,6 @@ export const BrowseView: React.FC<Props> = ({
     setHasMore(true);
     fetchCatalog(1, true, debouncedSearch, category, sourceFilter, sortBy);
   }, [debouncedSearch, category, sourceFilter, sortBy]);
-
-  // Autocomplete debounce with request ID tracking
-  useEffect(() => {
-    if (!search.trim() || search.length < 2) {
-      setSuggestions([]);
-      setShowSuggestions(false);
-      return;
-    }
-
-    const timer = setTimeout(async () => {
-      const currentReqId = ++suggestReqIdRef.current;
-      try {
-        const results = await invoke<WagoSearchResult[]>('browse_addons', {
-          page: 1,
-          query: search.trim(),
-          category: null,
-        });
-        if (currentReqId === suggestReqIdRef.current) {
-          const titles = results.slice(0, 5).map((r) => r.name);
-          setSuggestions(titles);
-          setShowSuggestions(titles.length > 0);
-        }
-      } catch (e) {
-        if (currentReqId === suggestReqIdRef.current) {
-          console.error('Failed to get suggestions:', e);
-        }
-      }
-    }, 250);
-
-    return () => clearTimeout(timer);
-  }, [search]);
 
   // Infinite Scroll Observer
   useEffect(() => {
@@ -244,7 +208,7 @@ export const BrowseView: React.FC<Props> = ({
     <div className="space-y-6">
       {/* Top Header Card & Search Controls */}
       <div className="bg-[#161922] p-5 rounded-2xl border border-[#262c3d] space-y-4">
-        {/* Search Input with Autocomplete */}
+        {/* Search Input */}
         <div className="relative">
           <div className="relative flex items-center">
             <Search size={16} className="absolute left-3.5 text-slate-500" />
@@ -252,30 +216,10 @@ export const BrowseView: React.FC<Props> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              onFocus={() => suggestions.length > 0 && setShowSuggestions(true)}
-              placeholder="Search thousands of WoW Addons on Wago (e.g. details, weakauras, plater)..."
+              placeholder="Search Wago, WoWInterface, Tukui & GitHub addons (e.g. details, weakauras, plater)..."
               className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
             />
           </div>
-
-          {/* Autocomplete Dropdown */}
-          {showSuggestions && suggestions.length > 0 && (
-            <div className="absolute top-full left-0 right-0 mt-1 bg-[#1a1e29] border border-[#262c3d] rounded-xl shadow-2xl z-30 overflow-hidden">
-              {suggestions.map((s) => (
-                <button
-                  key={s}
-                  onClick={() => {
-                    setSearch(s);
-                    setShowSuggestions(false);
-                  }}
-                  className="w-full text-left px-4 py-2 text-xs text-slate-200 hover:bg-[#222736] hover:text-amber-400 flex items-center gap-2 border-b border-[#262c3d]/50 last:border-0"
-                >
-                  <Search size={12} className="text-slate-500" />
-                  {s}
-                </button>
-              ))}
-            </div>
-          )}
         </div>
 
         {/* Source Filters & Sort Controls */}

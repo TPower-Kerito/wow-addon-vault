@@ -48,11 +48,13 @@ export interface AddonPackItem {
   repo?: string | null;
   wago_slug?: string | null;
   tukui_slug?: string | null;
+  wowi_id?: string | null;
 }
 
 export interface AddonPack {
   vault_version: string;
   name: string;
+  game_flavor?: GameFlavor | string | null;
   export_date: string;
   addons: AddonPackItem[];
 }

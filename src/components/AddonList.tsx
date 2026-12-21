@@ -20,6 +20,8 @@ import {
   Square,
   ChevronDown,
   ChevronRight,
+  Clock,
+  AlertCircle,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
 import { AddonContextMenu } from './AddonContextMenu';
@@ -33,23 +35,36 @@ interface Props {
   addons: Addon[];
   gameFlavor: GameFlavor;
   installingId: string | null;
+  queuedIds: Set<string>;
+  failedIds: Record<string, string>;
   onInstallOrUpdate: (id: string) => void;
+  onBatchUpdate: (ids: string[]) => void;
   onDelete: (id: string) => void;
   onOpenAddModal: () => void;
-  onSelectAddon?: (slug: string) => void;
+  onSelectAddon?: (addonId: string) => void;
   onUpdateAddon?: (updated: Addon) => void;
   onUpdateAll?: () => void;
   updatingAll?: boolean;
   autoUpdateEnabled?: boolean;
   onToggleAutoUpdate?: () => void;
-  showToast?: (msg: string) => void;
+  onRequestConfirm: (opts: {
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  }) => void;
+  showToast?: (msg: string, type?: 'info' | 'error') => void;
 }
 
 export const AddonList: React.FC<Props> = ({
   addons,
   gameFlavor,
   installingId,
+  queuedIds,
+  failedIds,
   onInstallOrUpdate,
+  onBatchUpdate,
   onDelete,
   onOpenAddModal,
   onSelectAddon,
@@ -58,10 +73,13 @@ export const AddonList: React.FC<Props> = ({
   updatingAll = false,
   autoUpdateEnabled = false,
   onToggleAutoUpdate,
+  onRequestConfirm,
   showToast = () => {},
 }) => {
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'updates' | 'github' | 'wago' | 'ignored'>('all');
+  const [filter, setFilter] = useState<
+    'all' | 'updates' | 'github' | 'wago' | 'wowi' | 'tukui' | 'local' | 'ignored'
+  >('all');
 
   // View Mode with localStorage persistence
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
@@ -128,6 +146,9 @@ export const AddonList: React.FC<Props> = ({
       if (filter === 'updates') return isAddonUpdatable(addon);
       if (filter === 'github') return addon.source === 'github';
       if (filter === 'wago') return addon.source === 'wago';
+      if (filter === 'wowi') return addon.source === 'wowi';
+      if (filter === 'tukui') return addon.source === 'tukui';
+      if (filter === 'local') return addon.source === 'local';
       if (filter === 'ignored') return Boolean(addon.ignored);
 
       return true;
@@ -164,7 +185,45 @@ export const AddonList: React.FC<Props> = ({
   const updateCount = addons.filter(isAddonUpdatable).length;
   const githubCount = addons.filter((a) => a.source === 'github').length;
   const wagoCount = addons.filter((a) => a.source === 'wago').length;
+  const wowiCount = addons.filter((a) => a.source === 'wowi').length;
+  const tukuiCount = addons.filter((a) => a.source === 'tukui').length;
+  const localCount = addons.filter((a) => a.source === 'local').length;
   const ignoredCount = addons.filter((a) => a.ignored).length;
+
+  const renderSourceBadge = (source: string) => {
+    switch (source) {
+      case 'github':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-400 border border-purple-500/20">
+            GitHub
+          </span>
+        );
+      case 'wowi':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            WoWInterface
+          </span>
+        );
+      case 'tukui':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20">
+            Tukui
+          </span>
+        );
+      case 'wago':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
+            Wago
+          </span>
+        );
+      default:
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-700/60 text-slate-300 border border-slate-600/60">
+            Local
+          </span>
+        );
+    }
+  };
 
   // Selection handlers
   const handleSelectAll = () => {
@@ -256,10 +315,56 @@ export const AddonList: React.FC<Props> = ({
     );
   };
 
-  // Helper for rendering Action Button
+  // Helper for rendering Action Button (with Queued / Updating / Error states)
   const renderActionButton = (addon: Addon, compact = false) => {
     const isBusy = installingId === addon.id;
+    const isQueued = queuedIds.has(addon.id);
+    const failedMsg = failedIds[addon.id];
     const hasUpdate = isAddonUpdatable(addon);
+
+    if (isQueued && !isBusy) {
+      return (
+        <span
+          className={`bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded-xl font-semibold flex items-center justify-center gap-1.5 select-none ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+        >
+          <Clock size={12} />
+          <span>Queued</span>
+        </span>
+      );
+    }
+
+    if (isBusy) {
+      return (
+        <span
+          className={`bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 rounded-xl font-bold flex items-center justify-center gap-1.5 select-none ${
+            compact ? 'px-3 py-1 text-xs' : 'px-4 py-2 text-xs'
+          }`}
+        >
+          <Loader2 size={13} className="animate-spin" />
+          <span>Updating...</span>
+        </span>
+      );
+    }
+
+    if (failedMsg) {
+      return (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onInstallOrUpdate(addon.id);
+          }}
+          title={failedMsg}
+          className={`bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/40 rounded-xl font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+        >
+          <AlertCircle size={12} />
+          <span>Retry</span>
+        </button>
+      );
+    }
 
     if (hasUpdate) {
       return (
@@ -273,12 +378,7 @@ export const AddonList: React.FC<Props> = ({
             compact ? 'px-3 py-1 text-xs' : 'px-4 py-2 text-xs'
           }`}
         >
-          {isBusy ? (
-            <>
-              <Loader2 size={13} className="animate-spin" />
-              <span>Updating...</span>
-            </>
-          ) : addon.installed_version ? (
+          {addon.installed_version ? (
             <>
               <ArrowUpCircle size={13} />
               <span>Update</span>
@@ -305,6 +405,23 @@ export const AddonList: React.FC<Props> = ({
       );
     }
 
+    if (addon.source === 'local') {
+      return (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            setAddonToLink(addon);
+          }}
+          className={`bg-[#1d222f] hover:bg-cyan-500/15 hover:text-cyan-300 text-slate-400 rounded-xl font-medium border border-[#2b3347] hover:border-cyan-500/40 transition-colors flex items-center justify-center gap-1.5 ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+          title="Link this local addon to GitHub, Wago, WoWInterface, or Tukui"
+        >
+          <span>Link Source</span>
+        </button>
+      );
+    }
+
     return (
       <button
         onClick={(e) => {
@@ -317,11 +434,7 @@ export const AddonList: React.FC<Props> = ({
         }`}
         title="Reinstall or check files"
       >
-        {isBusy ? (
-          <Loader2 size={12} className="animate-spin" />
-        ) : (
-          <CheckCircle2 size={12} className="text-emerald-400" />
-        )}
+        <CheckCircle2 size={12} className="text-emerald-400" />
         <span>Up to date</span>
       </button>
     );
@@ -388,6 +501,45 @@ export const AddonList: React.FC<Props> = ({
           >
             Wago ({wagoCount})
           </button>
+
+          {wowiCount > 0 && (
+            <button
+              onClick={() => setFilter('wowi')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'wowi'
+                  ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              WoWI ({wowiCount})
+            </button>
+          )}
+
+          {tukuiCount > 0 && (
+            <button
+              onClick={() => setFilter('tukui')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'tukui'
+                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Tukui ({tukuiCount})
+            </button>
+          )}
+
+          {localCount > 0 && (
+            <button
+              onClick={() => setFilter('local')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'local'
+                  ? 'bg-slate-700 text-slate-200 border border-slate-600'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Local ({localCount})
+            </button>
+          )}
 
           {ignoredCount > 0 && (
             <button
@@ -531,10 +683,12 @@ export const AddonList: React.FC<Props> = ({
           <div className="flex items-center gap-2">
             <button
               onClick={() => {
-                selectedIds.forEach((id) => onInstallOrUpdate(id));
+                const ids = Array.from(selectedIds);
                 setSelectedIds(new Set());
+                onBatchUpdate(ids);
               }}
-              className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-3 py-1 rounded-lg transition-colors flex items-center gap-1.5"
+              disabled={updatingAll}
+              className="bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold px-3 py-1 rounded-lg transition-colors flex items-center gap-1.5"
             >
               <ArrowUpCircle size={13} />
               Update Selected
@@ -649,13 +803,11 @@ export const AddonList: React.FC<Props> = ({
                   <tbody className="divide-y divide-[#202636]">
                     {sorted.map((addon) => {
                       const isSelected = selectedIds.has(addon.id);
-                      const targetSlug =
-                        addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
                       return (
                         <tr
                           key={addon.id}
-                          onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                          onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                           onContextMenu={(e) => handleContextMenu(e, addon)}
                           className={`hover:bg-[#1a1e2b] transition-colors cursor-pointer group ${
                             isSelected ? 'bg-amber-500/5' : ''
@@ -710,15 +862,7 @@ export const AddonList: React.FC<Props> = ({
 
                           {/* Source */}
                           <td className="py-2.5 px-3">
-                            <span
-                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                                addon.source === 'github'
-                                  ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
-                                  : 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/20'
-                              }`}
-                            >
-                              {addon.source === 'github' ? 'GitHub' : 'Wago'}
-                            </span>
+                            {renderSourceBadge(addon.source)}
                           </td>
 
                           {/* Author */}
@@ -750,13 +894,11 @@ export const AddonList: React.FC<Props> = ({
             <div className="space-y-2.5">
               {sorted.map((addon) => {
                 const isSelected = selectedIds.has(addon.id);
-                const targetSlug =
-                  addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
                 return (
                   <div
                     key={addon.id}
-                    onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                    onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                     onContextMenu={(e) => handleContextMenu(e, addon)}
                     className={`p-4 rounded-2xl bg-[#161922] border border-[#262c3d] hover:border-[#384259] hover:bg-[#1a1e29] transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 group cursor-pointer ${
                       isSelected ? 'ring-1 ring-amber-500/40 bg-amber-500/5' : ''
@@ -785,15 +927,7 @@ export const AddonList: React.FC<Props> = ({
                             {addon.name}
                           </h3>
 
-                          <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                              addon.source === 'github'
-                                ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
-                                : 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/20'
-                            }`}
-                          >
-                            {addon.source === 'github' ? 'GitHub' : 'Wago.io'}
-                          </span>
+                          {renderSourceBadge(addon.source)}
 
                           <span className="text-[11px] text-slate-400">by {addon.author}</span>
                           {renderInterfaceBadge(addon)}
@@ -865,13 +999,11 @@ export const AddonList: React.FC<Props> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
               {sorted.map((addon) => {
                 const isSelected = selectedIds.has(addon.id);
-                const targetSlug =
-                  addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
                 return (
                   <div
                     key={addon.id}
-                    onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                    onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                     onContextMenu={(e) => handleContextMenu(e, addon)}
                     className={`p-3.5 rounded-2xl bg-[#161922] border border-[#262c3d] hover:border-amber-500/40 hover:bg-[#1a1e29] transition-all flex flex-col justify-between gap-3 group cursor-pointer relative shadow-lg ${
                       isSelected ? 'ring-2 ring-amber-500/50 bg-amber-500/5' : ''
@@ -983,12 +1115,10 @@ export const AddonList: React.FC<Props> = ({
                       {!isCollapsed && (
                         <div className="divide-y divide-[#202636]">
                           {group.items.map((addon) => {
-                            const targetSlug =
-                              addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
                             return (
                               <div
                                 key={addon.id}
-                                onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                                onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                                 onContextMenu={(e) => handleContextMenu(e, addon)}
                                 className="px-4 py-2.5 flex items-center justify-between gap-4 hover:bg-[#1a1e2b] transition-colors cursor-pointer group"
                               >
@@ -1052,6 +1182,7 @@ export const AddonList: React.FC<Props> = ({
           onOpenLinkSource={(addon) => {
             setAddonToLink(addon);
           }}
+          onRequestConfirm={onRequestConfirm}
           showToast={showToast}
         />
       )}
