@@ -1,20 +1,26 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
 use crate::models::{Addon, ScannedAddon};
 
 #[derive(Debug, Clone)]
-struct RawTocInfo {
-    folder_name: String,
-    title: String,
-    version: String,
-    author: String,
-    notes: Option<String>,
-    wago_id: Option<String>,
-    curse_id: Option<String>,
+pub struct RawTocInfo {
+    pub folder_name: String,
+    pub title: String,
+    pub version: String,
+    pub author: String,
+    pub notes: Option<String>,
+    pub wago_id: Option<String>,
+    pub curse_id: Option<String>,
+    pub wowi_id: Option<String>,
+    pub tukui_id: Option<String>,
+    pub interface_versions: Vec<String>,
+    pub x_part_of: Option<String>,
+    pub dependencies: Vec<String>,
 }
 
-pub fn scan_addons_folder(wow_path: &str) -> Result<Vec<ScannedAddon>, String> {
+pub fn scan_addons_folder(wow_path: &str, game_flavor: Option<&str>) -> Result<Vec<ScannedAddon>, String> {
     if wow_path.trim().is_empty() {
         return Err("WoW path is not configured.".to_string());
     }
@@ -48,12 +54,12 @@ pub fn scan_addons_folder(wow_path: &str) -> Result<Vec<ScannedAddon>, String> {
             None => continue,
         };
 
-        // Skip Blizzard built-in addons
-        if folder_name.starts_with("Blizzard_") {
+        // Skip Blizzard built-in addons and hidden staging/backup folders
+        if folder_name.starts_with("Blizzard_") || folder_name.starts_with('.') {
             continue;
         }
 
-        if let Some(info) = parse_addon_dir(&path, &folder_name) {
+        if let Some(info) = parse_addon_dir_for_flavor(&path, &folder_name, game_flavor) {
             raw_list.push(info);
         }
     }
@@ -62,137 +68,86 @@ pub fn scan_addons_folder(wow_path: &str) -> Result<Vec<ScannedAddon>, String> {
     Ok(grouped)
 }
 
-fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
+pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
     let mut info_map: HashMap<String, RawTocInfo> = HashMap::new();
+    let mut lower_to_actual: HashMap<String, String> = HashMap::new();
     for item in &raw_list {
         info_map.insert(item.folder_name.clone(), item.clone());
+        lower_to_actual.insert(item.folder_name.to_lowercase(), item.folder_name.clone());
     }
 
     let all_folders: Vec<String> = raw_list.iter().map(|r| r.folder_name.clone()).collect();
     let mut root_to_folders: HashMap<String, Vec<String>> = HashMap::new();
     let mut assigned: HashSet<String> = HashSet::new();
 
-    // 1. Special case: DBM (Deadly Boss Mods has 25+ folders like DBM-Core, DBM-GUI, DBM-Party-*, DBM-Raids-*)
-    let dbm_folders: Vec<String> = all_folders
-        .iter()
-        .filter(|f| f.starts_with("DBM-") || f.starts_with("DBM_") || *f == "DBM")
-        .cloned()
-        .collect();
-
-    if !dbm_folders.is_empty() {
-        let root = if dbm_folders.contains(&"DBM-Core".to_string()) {
-            "DBM-Core".to_string()
-        } else {
-            dbm_folders[0].clone()
-        };
-
-        for f in &dbm_folders {
-            assigned.insert(f.clone());
+    // 1. Explicit `## X-Part-Of:` grouping (highest accuracy, CurseForge-style)
+    for item in &raw_list {
+        if let Some(parent_raw) = &item.x_part_of {
+            let parent_key = parent_raw.trim().to_lowercase();
+            if let Some(actual_parent) = lower_to_actual.get(&parent_key) {
+                if actual_parent != &item.folder_name {
+                    let entry = root_to_folders
+                        .entry(actual_parent.clone())
+                        .or_insert_with(|| vec![actual_parent.clone()]);
+                    if !entry.contains(&item.folder_name) {
+                        entry.push(item.folder_name.clone());
+                    }
+                    assigned.insert(item.folder_name.clone());
+                    assigned.insert(actual_parent.clone());
+                }
+            }
         }
-        root_to_folders.insert(root, dbm_folders);
     }
 
-    // 2. Special case: BigWigs (BigWigs, BigWigs_Core, BigWigs_Options, BigWigs_Plugins...)
-    let bw_folders: Vec<String> = all_folders
-        .iter()
-        .filter(|f| (f.starts_with("BigWigs_") || *f == "BigWigs") && !assigned.contains(*f))
-        .cloned()
-        .collect();
+    // 2. Well-known multi-folder suites
+    let suites: &[(&str, &[&str], &str)] = &[
+        ("DBM-Core", &["DBM-", "DBM_"], "DBM"),
+        ("BigWigs", &["BigWigs_"], "BigWigs"),
+        ("LittleWigs", &["LittleWigs_"], "LittleWigs"),
+        ("RaiderIO", &["RaiderIO_"], "RaiderIO"),
+        ("Dominos", &["Dominos_"], "Dominos"),
+        ("ElvUI", &["ElvUI_"], "ElvUI"),
+        ("Details", &["Details_"], "Details"),
+        ("WeakAuras", &["WeakAuras"], "WeakAuras"),
+    ];
 
-    if !bw_folders.is_empty() {
-        let root = if bw_folders.contains(&"BigWigs".to_string()) {
-            "BigWigs".to_string()
-        } else {
-            bw_folders[0].clone()
-        };
+    for (preferred_root, prefixes, exact) in suites {
+        let suite_folders: Vec<String> = all_folders
+            .iter()
+            .filter(|f| {
+                // WeakAurasCompanion is a separate companion app, don't merge it into WeakAuras
+                if *preferred_root == "WeakAuras" && f.eq_ignore_ascii_case("WeakAurasCompanion") {
+                    return false;
+                }
+                let matches = *f == *exact
+                    || *f == *preferred_root
+                    || prefixes.iter().any(|p| f.starts_with(p));
+                matches && !assigned.contains(*f)
+            })
+            .cloned()
+            .collect();
 
-        for f in &bw_folders {
-            assigned.insert(f.clone());
+        if !suite_folders.is_empty() {
+            let root = if suite_folders.iter().any(|f| f == preferred_root) {
+                (*preferred_root).to_string()
+            } else if root_to_folders.contains_key(*preferred_root) {
+                (*preferred_root).to_string()
+            } else {
+                suite_folders[0].clone()
+            };
+
+            let entry = root_to_folders.entry(root.clone()).or_default();
+            for f in &suite_folders {
+                if !entry.contains(f) {
+                    entry.push(f.clone());
+                }
+                assigned.insert(f.clone());
+            }
+            assigned.insert(root);
         }
-        root_to_folders.insert(root, bw_folders);
     }
 
-    // 3. Special case: LittleWigs (LittleWigs, LittleWigs_BattleForAzeroth, ...)
-    let lw_folders: Vec<String> = all_folders
-        .iter()
-        .filter(|f| (f.starts_with("LittleWigs_") || *f == "LittleWigs") && !assigned.contains(*f))
-        .cloned()
-        .collect();
-
-    if !lw_folders.is_empty() {
-        let root = if lw_folders.contains(&"LittleWigs".to_string()) {
-            "LittleWigs".to_string()
-        } else {
-            lw_folders[0].clone()
-        };
-
-        for f in &lw_folders {
-            assigned.insert(f.clone());
-        }
-        root_to_folders.insert(root, lw_folders);
-    }
-
-    // 4. Special case: RaiderIO (RaiderIO, RaiderIO_DB_*)
-    let rio_folders: Vec<String> = all_folders
-        .iter()
-        .filter(|f| (f.starts_with("RaiderIO_") || *f == "RaiderIO") && !assigned.contains(*f))
-        .cloned()
-        .collect();
-
-    if !rio_folders.is_empty() {
-        let root = if rio_folders.contains(&"RaiderIO".to_string()) {
-            "RaiderIO".to_string()
-        } else {
-            rio_folders[0].clone()
-        };
-
-        for f in &rio_folders {
-            assigned.insert(f.clone());
-        }
-        root_to_folders.insert(root, rio_folders);
-    }
-
-    // 5. Special case: Dominos (Dominos, Dominos_Cast, Dominos_Roll, Dominos_Config...)
-    let dom_folders: Vec<String> = all_folders
-        .iter()
-        .filter(|f| (f.starts_with("Dominos_") || *f == "Dominos") && !assigned.contains(*f))
-        .cloned()
-        .collect();
-
-    if !dom_folders.is_empty() {
-        let root = if dom_folders.contains(&"Dominos".to_string()) {
-            "Dominos".to_string()
-        } else {
-            dom_folders[0].clone()
-        };
-
-        for f in &dom_folders {
-            assigned.insert(f.clone());
-        }
-        root_to_folders.insert(root, dom_folders);
-    }
-
-    // 6. Special case: ElvUI (ElvUI, ElvUI_Libraries, ElvUI_Options)
-    let elv_folders: Vec<String> = all_folders
-        .iter()
-        .filter(|f| (f.starts_with("ElvUI_") || *f == "ElvUI") && !assigned.contains(*f))
-        .cloned()
-        .collect();
-
-    if !elv_folders.is_empty() {
-        let root = if elv_folders.contains(&"ElvUI".to_string()) {
-            "ElvUI".to_string()
-        } else {
-            elv_folders[0].clone()
-        };
-
-        for f in &elv_folders {
-            assigned.insert(f.clone());
-        }
-        root_to_folders.insert(root, elv_folders);
-    }
-
-    // 6. Generic prefix and suffix grouping for remaining folders
+    // 3. Remaining folders: group via Dependencies + prefix match or standard submodule suffixes
     let mut remaining: Vec<String> = all_folders
         .iter()
         .filter(|f| !assigned.contains(*f))
@@ -200,53 +155,72 @@ fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         .collect();
     remaining.sort_by_key(|f| f.len());
 
+    let standard_suffixes = [
+        "_Options",
+        "-Options",
+        "_Config",
+        "-Config",
+        "_UI",
+        "_Data",
+        "_Libraries",
+        "_Loader",
+        "_Templates",
+        "_ModelPaths",
+        "_Archive",
+        "_Backup",
+        "_Debug",
+    ];
+
     for folder in &remaining {
         if assigned.contains(folder) {
             continue;
         }
 
-        let mut parent_found = None;
+        let mut parent_found: Option<String> = None;
 
-        // Check if starts with any already registered root
-        for root in root_to_folders.keys() {
-            if folder.starts_with(&format!("{}_", root)) || folder.starts_with(&format!("{}-", root)) {
-                parent_found = Some(root.clone());
-                break;
-            }
-        }
-
-        // Check if starts with any other root folder
-        if parent_found.is_none() {
-            for other in &remaining {
-                if other != folder
-                    && (folder.starts_with(&format!("{}_", other))
-                        || folder.starts_with(&format!("{}-", other)))
-                {
-                    parent_found = Some(other.clone());
-                    break;
-                }
-            }
-        }
-
-        // Check common suffixes (_UI, _Options, _Config, _Data, _Backup, _Debug)
-        if parent_found.is_none() {
-            for suffix in &["_UI", "_Options", "_Config", "_Data", "_Backup", "_Debug"] {
-                if folder.ends_with(suffix) {
-                    let base = &folder[..folder.len() - suffix.len()];
-                    if info_map.contains_key(base) {
-                        parent_found = Some(base.to_string());
+        // 3a. Check declared Dependencies / RequiredDeps when folder also shares the parent prefix
+        if let Some(info) = info_map.get(folder) {
+            for dep in &info.dependencies {
+                if let Some(actual_dep) = lower_to_actual.get(&dep.to_lowercase()) {
+                    if actual_dep != folder
+                        && (folder.starts_with(&format!("{}_", actual_dep))
+                            || folder.starts_with(&format!("{}-", actual_dep)))
+                    {
+                        parent_found = Some(actual_dep.clone());
                         break;
                     }
                 }
             }
         }
 
+        // 3b. Check standard submodule suffixes (e.g. Foo_Options -> Foo)
+        if parent_found.is_none() {
+            for suffix in &standard_suffixes {
+                if folder.ends_with(suffix) && folder.len() > suffix.len() {
+                    let base = &folder[..folder.len() - suffix.len()];
+                    if let Some(actual_base) = lower_to_actual.get(&base.to_lowercase()) {
+                        if actual_base != folder {
+                            parent_found = Some(actual_base.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(p) = parent_found {
-            root_to_folders.entry(p.clone()).or_default().push(folder.clone());
+            let entry = root_to_folders
+                .entry(p.clone())
+                .or_insert_with(|| vec![p.clone()]);
+            if !entry.contains(folder) {
+                entry.push(folder.clone());
+            }
             assigned.insert(folder.clone());
             assigned.insert(p);
         } else {
-            root_to_folders.insert(folder.clone(), vec![folder.clone()]);
+            root_to_folders
+                .entry(folder.clone())
+                .or_insert_with(|| vec![folder.clone()]);
             assigned.insert(folder.clone());
         }
     }
@@ -260,7 +234,6 @@ fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         if let Some(root_info) = info_map.get(&root) {
             let mut display_title = root_info.title.clone();
 
-            // Nice readable titles for well-known giants
             if root == "DBM-Core" || root.starts_with("DBM") {
                 display_title = "Deadly Boss Mods (DBM)".to_string();
             } else if root == "BigWigs" {
@@ -282,6 +255,9 @@ fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
                 notes: root_info.notes.clone(),
                 wago_id: root_info.wago_id.clone(),
                 curse_id: root_info.curse_id.clone(),
+                wowi_id: root_info.wowi_id.clone(),
+                tukui_id: root_info.tukui_id.clone(),
+                interface_versions: root_info.interface_versions.clone(),
             });
         }
     }
@@ -290,56 +266,137 @@ fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
     result
 }
 
-fn parse_addon_dir(dir: &Path, folder_name: &str) -> Option<RawTocInfo> {
-    let primary_toc = dir.join(format!("{}.toc", folder_name));
-    let toc_path = if primary_toc.exists() {
-        primary_toc
-    } else {
-        let mut found = None;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() && p.extension().map_or(false, |ext| ext.eq_ignore_ascii_case("toc")) {
-                    found = Some(p);
-                    break;
-                }
-            }
-        }
-        found?
+/// Selects the best `.toc` file inside `dir` according to the active `game_flavor`.
+pub fn select_toc_file(dir: &Path, folder_name: &str, game_flavor: Option<&str>) -> Option<PathBuf> {
+    let flavor = game_flavor.unwrap_or("retail").to_lowercase();
+
+    let preferred_suffixes: &[&str] = match flavor.as_str() {
+        "forever" => &["_Forever", "-Forever"],
+        "classic_era" | "vanilla" => &["_Vanilla", "-Vanilla", "_Classic", "-Classic"],
+        "classic" => &["_Mists", "-Mists", "_Cata", "-Cata", "_Classic", "-Classic"],
+        "all" => &["", "_Mainline", "-Mainline", "_Forever", "-Forever"],
+        _ => &["_Mainline", "-Mainline"],
     };
 
-    let content = fs::read_to_string(&toc_path).ok()?;
+    // 1. Check exact `{folder_name}{suffix}.toc` in flavor priority order
+    for suffix in preferred_suffixes {
+        let candidate = dir.join(format!("{}{}.toc", folder_name, suffix));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    // 2. Fallback to base `{folder_name}.toc`
+    let base_toc = dir.join(format!("{}.toc", folder_name));
+    if base_toc.is_file() {
+        return Some(base_toc);
+    }
+
+    // 3. Scan directory for any `.toc` file, preferring flavor-matching suffixes
+    let mut all_tocs: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .map_or(false, |ext| ext.eq_ignore_ascii_case("toc"))
+        })
+        .collect();
+
+    all_tocs.sort();
+
+    for suffix in preferred_suffixes {
+        if suffix.is_empty() {
+            continue;
+        }
+        let suffix_lower = format!("{}.toc", suffix.to_lowercase());
+        if let Some(found) = all_tocs.iter().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_lowercase().ends_with(&suffix_lower))
+                .unwrap_or(false)
+        }) {
+            return Some(found.clone());
+        }
+    }
+
+    all_tocs.into_iter().next()
+}
+
+pub fn parse_toc_content(folder_name: &str, raw_bytes: &[u8]) -> RawTocInfo {
+    let decoded = String::from_utf8_lossy(raw_bytes);
+    let content = decoded.strip_prefix('\u{FEFF}').unwrap_or(&decoded);
+
     let mut title = folder_name.to_string();
     let mut version = "1.0.0".to_string();
     let mut author = "Unknown".to_string();
     let mut notes = None;
     let mut wago_id = None;
     let mut curse_id = None;
+    let mut wowi_id = None;
+    let mut tukui_id = None;
+    let mut interface_versions: Vec<String> = Vec::new();
+    let mut x_part_of = None;
+    let mut dependencies: Vec<String> = Vec::new();
 
     for line in content.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
         if !trimmed.starts_with("##") {
             continue;
         }
 
         let header_content = trimmed.trim_start_matches('#').trim();
         if let Some((key, val)) = header_content.split_once(':') {
-            let key = key.trim();
+            let key_lower = key.trim().to_lowercase();
             let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
 
-            match key.to_lowercase().as_str() {
+            match key_lower.as_str() {
                 "title" => title = clean_wow_text(val),
                 "version" => version = clean_wow_text(val),
                 "author" => author = clean_wow_text(val),
                 "notes" => notes = Some(clean_wow_text(val)),
                 "x-wago-id" => wago_id = Some(val.to_string()),
                 "x-curse-project-id" | "x-curse-id" => curse_id = Some(val.to_string()),
+                "x-wowi-id" => wowi_id = Some(val.to_string()),
+                "x-tukui-projectid" => tukui_id = Some(val.to_string()),
+                "x-part-of" => x_part_of = Some(val.to_string()),
+                "dependencies" | "requireddeps" | "dep" | "deps" => {
+                    for dep in val.split(|c: char| c == ',' || c.is_whitespace()) {
+                        let d = dep.trim();
+                        if !d.is_empty() && !dependencies.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                            dependencies.push(d.to_string());
+                        }
+                    }
+                }
+                "interface"
+                | "interface-mainline"
+                | "interface-forever"
+                | "interface-vanilla"
+                | "interface-classic"
+                | "interface-cata"
+                | "interface-mists"
+                | "interface-bcc"
+                | "interface-tbc"
+                | "interface-wrath" => {
+                    for iv in val.split(',') {
+                        let clean_iv = iv.trim();
+                        if !clean_iv.is_empty()
+                            && !interface_versions.iter().any(|x| x == clean_iv)
+                        {
+                            interface_versions.push(clean_iv.to_string());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    Some(RawTocInfo {
+    RawTocInfo {
         folder_name: folder_name.to_string(),
         title,
         version,
@@ -347,10 +404,31 @@ fn parse_addon_dir(dir: &Path, folder_name: &str) -> Option<RawTocInfo> {
         notes,
         wago_id,
         curse_id,
-    })
+        wowi_id,
+        tukui_id,
+        interface_versions,
+        x_part_of,
+        dependencies,
+    }
 }
 
-fn clean_wow_text(text: &str) -> String {
+pub fn parse_addon_dir_for_flavor(
+    dir: &Path,
+    folder_name: &str,
+    game_flavor: Option<&str>,
+) -> Option<RawTocInfo> {
+    let toc_path = select_toc_file(dir, folder_name, game_flavor)?;
+    let raw_bytes = fs::read(&toc_path).ok()?;
+    Some(parse_toc_content(folder_name, &raw_bytes))
+}
+
+/// Strips WoW UI escape sequences:
+/// - `|cAARRGGBB` (hex color)
+/// - `|cnColorName:` (named color)
+/// - `|r` (color reset)
+/// - `|Tpath:...|t` (inline texture)
+/// - `|Aatlas:...|a` (inline atlas)
+pub fn clean_wow_text(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
 
@@ -358,13 +436,48 @@ fn clean_wow_text(text: &str) -> String {
         if c == '|' {
             if let Some(&next) = chars.peek() {
                 if next == 'c' || next == 'C' {
-                    chars.next();
-                    for _ in 0..8 {
-                        chars.next();
+                    chars.next(); // consume 'c'
+                    if matches!(chars.peek(), Some(&'n') | Some(&'N')) {
+                        // Named color: |cnColorName:
+                        chars.next(); // consume 'n'
+                        while let Some(ch) = chars.next() {
+                            if ch == ':' {
+                                break;
+                            }
+                        }
+                    } else {
+                        // Hex color: |cAARRGGBB (8 hex digits)
+                        for _ in 0..8 {
+                            if chars.peek().map_or(false, |ch| ch.is_ascii_hexdigit()) {
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
                     }
                     continue;
                 } else if next == 'r' || next == 'R' {
                     chars.next();
+                    continue;
+                } else if next == 'T' {
+                    // Inline texture: |T...|t
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '|' && matches!(chars.peek(), Some(&'t')) {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                } else if next == 'A' {
+                    // Inline atlas: |A...|a
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '|' && matches!(chars.peek(), Some(&'a')) {
+                            chars.next();
+                            break;
+                        }
+                    }
                     continue;
                 }
             }
@@ -385,14 +498,15 @@ pub fn convert_scanned_to_addons_with_catalogue(
         let folder_lower = s.folder_name.to_lowercase();
         let title_lower = s.title.to_lowercase();
 
-        let mut matched_source = "wago".to_string();
+        // Default to "local" so unmatched addons do NOT spam Wago with guessed-slug 404s
+        let mut matched_source = "local".to_string();
         let mut matched_id = format!("local:{}", s.folder_name);
         let mut matched_repo = None;
         let mut matched_wago_slug = s.wago_id.clone();
         let mut matched_image = None;
         let mut matched_summary = s.notes.clone();
 
-        // 1. Match ElvUI / Tukui
+        // 1. Match ElvUI / Tukui (folder, title, or X-Tukui-ProjectID)
         if folder_lower == "elvui"
             || title_lower == "elvui"
             || s.folders.iter().any(|f| f.eq_ignore_ascii_case("elvui"))
@@ -408,7 +522,7 @@ pub fn convert_scanned_to_addons_with_catalogue(
             matched_id = "tukui:tukui".to_string();
             matched_image = Some("https://storage.tukui.org/Tukui-Logo.png".to_string());
         } else if let Some(idx) = index {
-            // 2. Lookup in GitHub Catalogue
+            // 2. Lookup in Open GitHub Catalogue
             if let Some(entry) = idx
                 .lookup(s.curse_id.as_deref(), s.wago_id.as_deref(), &s.folder_name)
                 .or_else(|| idx.lookup(s.curse_id.as_deref(), s.wago_id.as_deref(), &s.title))
@@ -423,8 +537,8 @@ pub fn convert_scanned_to_addons_with_catalogue(
             }
         }
 
-        // 3. Fallbacks for giants if not yet matched
-        if matched_source == "wago" && matched_repo.is_none() {
+        // 3. Explicit fallbacks only (never guess random Wago slugs)
+        if matched_source == "local" {
             if folder_lower == "dbm-core"
                 || folder_lower == "dbm"
                 || s.folders.iter().any(|f| f.eq_ignore_ascii_case("dbm-core"))
@@ -443,14 +557,15 @@ pub fn convert_scanned_to_addons_with_catalogue(
                 matched_id = format!("wago:{}", wid);
                 matched_wago_slug = Some(wid.clone());
             } else {
-                let fallback_slug = s
-                    .folder_name
-                    .to_lowercase()
-                    .replace(' ', "-")
-                    .replace(|c: char| !c.is_alphanumeric() && c != '-', "");
-                matched_wago_slug = Some(fallback_slug);
+                matched_wago_slug = None;
             }
         }
+
+        let iface = if s.interface_versions.is_empty() {
+            None
+        } else {
+            Some(s.interface_versions)
+        };
 
         mapped_addons.push(Addon {
             id: matched_id,
@@ -469,6 +584,7 @@ pub fn convert_scanned_to_addons_with_catalogue(
             updated_at: None,
             ignored: None,
             release_channel: None,
+            interface_versions: iface,
         });
     }
 
@@ -488,6 +604,9 @@ pub fn convert_scanned_to_addons_with_catalogue(
             }
             if existing.image_url.is_none() && addon.image_url.is_some() {
                 existing.image_url = addon.image_url;
+            }
+            if existing.interface_versions.is_none() && addon.interface_versions.is_some() {
+                existing.interface_versions = addon.interface_versions;
             }
         } else {
             by_id.insert(addon.id.clone(), addon);

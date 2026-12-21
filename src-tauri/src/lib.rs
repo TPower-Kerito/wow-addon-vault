@@ -54,7 +54,9 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
     });
 
     if has_legacy_submodules && !settings.wow_path.trim().is_empty() {
-        if let Ok(scanned) = scanner::scan_addons_folder(&settings.wow_path) {
+        if let Ok(scanned) =
+            scanner::scan_addons_folder(&settings.wow_path, settings.game_flavor.as_deref())
+        {
             let mut manual_addons: Vec<Addon> = addons
                 .into_iter()
                 .filter(|a| a.source == "github" || a.id.starts_with("github:"))
@@ -103,7 +105,7 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
 #[tauri::command]
 fn scan_disk_addons() -> Result<Vec<ScannedAddon>, String> {
     let settings = config::load_settings();
-    scanner::scan_addons_folder(&settings.wow_path)
+    scanner::scan_addons_folder(&settings.wow_path, settings.game_flavor.as_deref())
 }
 
 #[tauri::command]
@@ -162,10 +164,15 @@ async fn import_scanned_addons(
             existing.folders.dedup();
 
             // Upgrade source if new_addon matched GitHub or Tukui
-            if existing.source == "wago" && (new_addon.source == "github" || new_addon.source == "tukui") {
+            if (existing.source == "wago" || existing.source == "local")
+                && (new_addon.source == "github" || new_addon.source == "tukui")
+            {
                 existing.source = new_addon.source;
                 existing.id = new_addon.id;
                 existing.repo = new_addon.repo;
+            }
+            if existing.interface_versions.is_none() && new_addon.interface_versions.is_some() {
+                existing.interface_versions = new_addon.interface_versions;
             }
 
             if existing.installed_version.is_none() && new_addon.installed_version.is_some() {
@@ -382,6 +389,7 @@ async fn add_addon_from_github(
         updated_at: gh.release_date,
         ignored: None,
         release_channel: None,
+        interface_versions: None,
     };
 
     let _guard = state.vault_lock.lock().await;
@@ -450,6 +458,7 @@ async fn add_addon_from_tukui(
         updated_at: t.last_update,
         ignored: None,
         release_channel: None,
+        interface_versions: None,
     };
 
     let _guard = state.vault_lock.lock().await;
@@ -613,6 +622,7 @@ async fn install_specific_version(
                 updated_at: None,
                 ignored: None,
                 release_channel: None,
+                interface_versions: None,
             }
         };
         (settings, target)
@@ -626,6 +636,7 @@ async fn install_specific_version(
         &mut target,
         &settings.wow_path,
         settings.github_token.as_deref(),
+        settings.game_flavor.as_deref(),
     )
     .await?;
 
@@ -826,6 +837,7 @@ async fn install_or_update(
         &mut target,
         &settings.wow_path,
         settings.github_token.as_deref(),
+        settings.game_flavor.as_deref(),
     )
     .await?;
 
@@ -1428,6 +1440,9 @@ mod tests {
                 notes: None,
                 wago_id: None,
                 curse_id: Some("2154".to_string()),
+                wowi_id: None,
+                tukui_id: None,
+                interface_versions: vec!["110105".to_string()],
             },
             ScannedAddon {
                 folder_name: "ElvUI".to_string(),
@@ -1438,6 +1453,9 @@ mod tests {
                 notes: None,
                 wago_id: None,
                 curse_id: None,
+                wowi_id: None,
+                tukui_id: None,
+                interface_versions: vec!["110105".to_string()],
             },
         ];
 
@@ -1603,5 +1621,249 @@ mod tests {
         assert_eq!(rl.limit, Some(5000));
         assert_eq!(rl.reset_at, Some(1799999999));
         assert!(rl.authenticated);
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                writer.start_file(*name, opts).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn test_zip_slip_rejection() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_zipslip_{}", std::process::id()));
+        let addons_dir = tmp.join("Interface").join("AddOns");
+        std::fs::create_dir_all(&addons_dir).unwrap();
+
+        let malicious_zip = build_test_zip(&[
+            ("MyAddon/MyAddon.toc", b"## Title: Safe\n"),
+            ("../evil.lua", b"print('pwned')"),
+        ]);
+
+        let res = installer::extract_and_install_zip_bytes(
+            &malicious_zip,
+            &addons_dir,
+            &[],
+            Some("retail"),
+        );
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("Zip Slip"));
+        assert!(!tmp.join("Interface").join("evil.lua").exists());
+        assert!(!addons_dir.join("MyAddon").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_github_single_addon_zipball_rename() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_zipball_{}", std::process::id()));
+        let addons_dir = tmp.join("Interface").join("AddOns");
+        std::fs::create_dir_all(&addons_dir).unwrap();
+
+        let zip_bytes = build_test_zip(&[
+            (
+                "Author-MyCoolAddon-a1b2c3d/MyCoolAddon.toc",
+                b"## Interface: 110105\n## Title: |cFF00FF00My Cool Addon|r\n## Version: @project-version@\n",
+            ),
+            ("Author-MyCoolAddon-a1b2c3d/Core.lua", b"local x = 1"),
+        ]);
+
+        let res = installer::extract_and_install_zip_bytes(
+            &zip_bytes,
+            &addons_dir,
+            &[],
+            Some("retail"),
+        )
+        .unwrap();
+
+        assert_eq!(res.folders, vec!["MyCoolAddon".to_string()]);
+        assert_eq!(res.interface_versions, vec!["110105".to_string()]);
+        assert_eq!(res.toc_title.as_deref(), Some("My Cool Addon"));
+        assert!(addons_dir.join("MyCoolAddon").join("MyCoolAddon.toc").exists());
+        assert!(!addons_dir.join("Author-MyCoolAddon-a1b2c3d").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_nested_path_flattening_and_junk_filtering() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_nested_{}", std::process::id()));
+        let addons_dir = tmp.join("Interface").join("AddOns");
+        std::fs::create_dir_all(&addons_dir).unwrap();
+
+        let zip_bytes = build_test_zip(&[
+            ("repo-main/README.md", b"# Readme"),
+            ("repo-main/LICENSE", b"MIT"),
+            ("repo-main/.github/workflows/ci.yml", b"name: ci"),
+            (
+                "repo-main/Interface/AddOns/SuiteCore/SuiteCore.toc",
+                b"## Interface: 110105, 16001\n## Title: Suite Core\n",
+            ),
+            (
+                "repo-main/Interface/AddOns/SuiteCore/Libs/LibStub/LibStub.toc",
+                b"## Title: LibStub\n",
+            ),
+            (
+                "repo-main/Interface/AddOns/SuiteOptions/SuiteOptions.toc",
+                b"## Title: Suite Options\n## X-Part-Of: SuiteCore\n",
+            ),
+        ]);
+
+        let res = installer::extract_and_install_zip_bytes(
+            &zip_bytes,
+            &addons_dir,
+            &[],
+            Some("retail"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            res.folders,
+            vec!["SuiteCore".to_string(), "SuiteOptions".to_string()]
+        );
+        // Embedded LibStub must stay inside SuiteCore/Libs, NOT hoisted to AddOns/LibStub
+        assert!(!addons_dir.join("LibStub").exists());
+        assert!(addons_dir.join("SuiteCore").join("Libs").join("LibStub").join("LibStub.toc").exists());
+        // Root repo junk must NOT pollute Interface/AddOns
+        assert!(!addons_dir.join("README.md").exists());
+        assert!(!addons_dir.join("LICENSE").exists());
+        assert!(!addons_dir.join(".github").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_transactional_safety_preserves_existing_addon_on_bad_zip() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_tx_{}", std::process::id()));
+        let addons_dir = tmp.join("Interface").join("AddOns");
+        let existing_dir = addons_dir.join("ExistingAddon");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(existing_dir.join("ExistingAddon.toc"), "## Title: Existing\n").unwrap();
+
+        // 1. Corrupt bytes
+        let res1 = installer::extract_and_install_zip_bytes(
+            b"not-a-valid-zip",
+            &addons_dir,
+            &["ExistingAddon".to_string()],
+            Some("retail"),
+        );
+        assert!(res1.is_err());
+        assert!(existing_dir.join("ExistingAddon.toc").exists());
+
+        // 2. Valid zip with no `.toc` file
+        let no_toc_zip = build_test_zip(&[("README.md", b"hello")]);
+        let res2 = installer::extract_and_install_zip_bytes(
+            &no_toc_zip,
+            &addons_dir,
+            &["ExistingAddon".to_string()],
+            Some("retail"),
+        );
+        assert!(res2.is_err());
+        assert!(existing_dir.join("ExistingAddon.toc").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_toc_parser_bom_latin1_multi_interface_and_escapes() {
+        // UTF-8 BOM + Latin-1 byte (0xE9 = 'é') + multi-interface + modern escapes + metadata IDs
+        let mut raw: Vec<u8> = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(b"## Interface: 110105, 110107\n");
+        raw.extend_from_slice(b"## Interface-Forever: 16001\n");
+        raw.extend_from_slice(b"## Title: |TInterface\\Icons\\INV_Misc_Bag_08:16|t |cnGOLD_FONT_COLOR:Super|r |cFF00FF00Addon|r |Aatlas:16:16|a\n");
+        raw.extend_from_slice(b"## Author: Ren");
+        raw.push(0xE9); // non-UTF-8 Latin-1 byte
+        raw.extend_from_slice(b"\n");
+        raw.extend_from_slice(b"## Version: 3.4.5\n");
+        raw.extend_from_slice(b"## X-WoWI-ID: 24766\n");
+        raw.extend_from_slice(b"## X-Tukui-ProjectID: 42\n");
+        raw.extend_from_slice(b"## X-Wago-ID: baNDD4No\n");
+        raw.extend_from_slice(b"## X-Part-Of: ParentAddon\n");
+        raw.extend_from_slice(b"## Dependencies: ParentAddon, LibStub\n");
+
+        let parsed = scanner::parse_toc_content("SuperAddon", &raw);
+        assert_eq!(parsed.title, "Super Addon");
+        assert_eq!(parsed.version, "3.4.5");
+        assert_eq!(parsed.interface_versions, vec!["110105", "110107", "16001"]);
+        assert_eq!(parsed.wowi_id.as_deref(), Some("24766"));
+        assert_eq!(parsed.tukui_id.as_deref(), Some("42"));
+        assert_eq!(parsed.wago_id.as_deref(), Some("baNDD4No"));
+        assert_eq!(parsed.x_part_of.as_deref(), Some("ParentAddon"));
+        assert_eq!(parsed.dependencies, vec!["ParentAddon", "LibStub"]);
+        assert!(parsed.author.starts_with("Ren"));
+    }
+
+    #[test]
+    fn test_flavor_toc_priority_and_x_part_of_grouping() {
+        let tmp = std::env::temp_dir().join(format!("wow_vault_toc_prio_{}", std::process::id()));
+        let addons_dir = tmp.join("Interface").join("AddOns");
+        let parent_dir = addons_dir.join("MySuite");
+        let child_dir = addons_dir.join("MySuiteModule");
+        let unrelated_dir = addons_dir.join("StandaloneAddon");
+        std::fs::create_dir_all(&parent_dir).unwrap();
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+
+        std::fs::write(
+            parent_dir.join("MySuite.toc"),
+            "## Interface: 110105\n## Title: MySuite Base\n## Version: 1.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            parent_dir.join("MySuite_Mainline.toc"),
+            "## Interface: 110107\n## Title: MySuite Retail\n## Version: 1.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            parent_dir.join("MySuite_Forever.toc"),
+            "## Interface: 16001\n## Title: MySuite Forever\n## Version: 1.0-forever\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child_dir.join("MySuiteModule.toc"),
+            "## Interface: 110107\n## Title: MySuite Module\n## X-Part-Of: MySuite\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unrelated_dir.join("StandaloneAddon.toc"),
+            "## Interface: 110107\n## Title: Standalone Addon\n",
+        )
+        .unwrap();
+
+        // Check Retail TOC priority
+        let retail_scanned =
+            scanner::scan_addons_folder(tmp.to_str().unwrap(), Some("retail")).unwrap();
+        let suite_retail = retail_scanned.iter().find(|s| s.folder_name == "MySuite").unwrap();
+        assert_eq!(suite_retail.title, "MySuite Retail");
+        assert_eq!(suite_retail.interface_versions, vec!["110107"]);
+        assert_eq!(
+            suite_retail.folders,
+            vec!["MySuite".to_string(), "MySuiteModule".to_string()]
+        );
+
+        // Check Forever TOC priority
+        let forever_scanned =
+            scanner::scan_addons_folder(tmp.to_str().unwrap(), Some("forever")).unwrap();
+        let suite_forever = forever_scanned.iter().find(|s| s.folder_name == "MySuite").unwrap();
+        assert_eq!(suite_forever.title, "MySuite Forever");
+        assert_eq!(suite_forever.interface_versions, vec!["16001"]);
+
+        // Unmatched local addon must stay source="local" (never guessed as "wago")
+        let converted = scanner::convert_scanned_to_addons(retail_scanned);
+        let standalone = converted.iter().find(|a| a.name == "Standalone Addon").unwrap();
+        assert_eq!(standalone.source, "local");
+        assert_eq!(standalone.id, "local:StandaloneAddon");
+        assert!(standalone.wago_slug.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

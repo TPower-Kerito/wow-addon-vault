@@ -42,6 +42,8 @@ pub struct Addon {
     pub ignored: Option<bool>,
     #[serde(default)]
     pub release_channel: Option<String>,
+    #[serde(default)]
+    pub interface_versions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +94,12 @@ pub struct ScannedAddon {
     pub notes: Option<String>,
     pub wago_id: Option<String>,
     pub curse_id: Option<String>,
+    #[serde(default)]
+    pub wowi_id: Option<String>,
+    #[serde(default)]
+    pub tukui_id: Option<String>,
+    #[serde(default)]
+    pub interface_versions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

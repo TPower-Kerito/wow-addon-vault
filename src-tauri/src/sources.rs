@@ -598,6 +598,7 @@ pub async fn fetch_wago_addon(
         updated_at: None,
         ignored: None,
         release_channel: None,
+        interface_versions: None,
     })
 }
 

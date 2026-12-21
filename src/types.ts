@@ -23,6 +23,7 @@ export interface Addon {
   updated_at?: string | null;
   ignored?: boolean | null;
   release_channel?: 'release' | 'beta' | 'alpha' | string | null;
+  interface_versions?: string[] | null;
 }
 
 export interface AddonPackItem {
@@ -84,6 +85,9 @@ export interface ScannedAddon {
   notes?: string | null;
   wago_id?: string | null;
   curse_id?: string | null;
+  wowi_id?: string | null;
+  tukui_id?: string | null;
+  interface_versions?: string[];
 }
 
 export interface AppUpdateInfo {
