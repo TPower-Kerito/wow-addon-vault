@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import type { Settings } from '../types';
+import React, { useState, useEffect } from 'react';
+import type { FlavorInfo, GameFlavor, GitHubRateLimit, Settings } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { X, Folder, Sparkles, Key, Check, AlertCircle, Layout, Gamepad2 } from 'lucide-react';
@@ -8,34 +8,80 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   settings: Settings;
+  detectedFlavors: FlavorInfo[];
   onSave: (newSettings: Settings) => void;
 }
 
-export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSave }) => {
-  const [wowPath, setWowPath] = useState(settings.wow_path || '');
+const FLAVOR_OPTIONS: Array<{ id: GameFlavor; label: string; folder: string; hint: string }> = [
+  { id: 'retail', label: 'Retail', folder: '_retail_', hint: '11.x / 12.x' },
+  { id: 'forever', label: 'WoW Forever', folder: '_forever_', hint: '1.60.x (160xx)' },
+  { id: 'classic_era', label: 'Classic Era', folder: '_classic_era_', hint: '1.15.x (115xx)' },
+  { id: 'classic', label: 'Classic Progression', folder: '_classic_', hint: '4.4.x / 5.5.x' },
+];
+
+export const SettingsModal: React.FC<Props> = ({
+  isOpen,
+  onClose,
+  settings,
+  detectedFlavors,
+  onSave,
+}) => {
+  const [wowRootPath, setWowRootPath] = useState(settings.wow_root_path || settings.wow_path || '');
+  const [flavorPaths, setFlavorPaths] = useState<Record<string, string>>(settings.flavor_paths || {});
   const [githubToken, setGithubToken] = useState(settings.github_token || '');
   const [detailsViewMode, setDetailsViewMode] = useState<'full' | 'drawer'>(
     (settings.details_view_mode as 'full' | 'drawer') || 'full'
   );
-  const [gameFlavor, setGameFlavor] = useState<'retail' | 'forever' | 'all'>(
-    (settings.game_flavor as 'retail' | 'forever' | 'all') || 'retail'
+  const [gameFlavor, setGameFlavor] = useState<GameFlavor>(
+    (settings.game_flavor as GameFlavor) || 'retail'
   );
   const [autoUpdateAddons, setAutoUpdateAddons] = useState(Boolean(settings.auto_update_addons));
   const [statusMsg, setStatusMsg] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [detecting, setDetecting] = useState(false);
+  const [rateLimit, setRateLimit] = useState<GitHubRateLimit | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setWowRootPath(settings.wow_root_path || settings.wow_path || '');
+    setFlavorPaths({ ...(settings.flavor_paths || {}) });
+    setGithubToken(settings.github_token || '');
+    setDetailsViewMode((settings.details_view_mode as 'full' | 'drawer') || 'full');
+    setGameFlavor((settings.game_flavor as GameFlavor) || 'retail');
+    setAutoUpdateAddons(Boolean(settings.auto_update_addons));
+    setStatusMsg(null);
+
+    invoke<GitHubRateLimit>('get_github_rate_limit')
+      .then((rl) => setRateLimit(rl))
+      .catch(() => {});
+  }, [isOpen, settings]);
 
   if (!isOpen) return null;
 
-  const handleBrowse = async () => {
+  const handleBrowseRoot = async () => {
     try {
       const selected = await open({
         directory: true,
         multiple: false,
-        title: 'Select World of Warcraft Directory (_retail_ or _classic_)',
+        title: 'Select World of Warcraft Root Directory (containing _retail_, _forever_, _classic_)',
       });
 
       if (selected && typeof selected === 'string') {
-        setWowPath(selected);
+        setWowRootPath(selected);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleBrowseFlavorOverride = async (flavorId: GameFlavor, label: string) => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: `Select Custom Directory for ${label}`,
+      });
+      if (selected && typeof selected === 'string') {
+        setFlavorPaths((prev) => ({ ...prev, [flavorId]: selected }));
       }
     } catch (e) {
       console.error(e);
@@ -48,8 +94,8 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
     try {
       const detected = await invoke<string | null>('auto_detect_wow_path');
       if (detected) {
-        setWowPath(detected);
-        setStatusMsg({ text: `Detected WoW at: ${detected}`, type: 'success' });
+        setWowRootPath(detected);
+        setStatusMsg({ text: `Detected WoW Root at: ${detected}`, type: 'success' });
       } else {
         setStatusMsg({ text: 'Could not auto-detect WoW directory. Please browse manually.', type: 'error' });
       }
@@ -62,8 +108,15 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedOverrides: Record<string, string> = {};
+    for (const [k, v] of Object.entries(flavorPaths)) {
+      if (v && v.trim()) cleanedOverrides[k] = v.trim();
+    }
+
     const updated: Settings = {
-      wow_path: wowPath.trim(),
+      wow_path: settings.wow_path || '',
+      wow_root_path: wowRootPath.trim() ? wowRootPath.trim() : null,
+      flavor_paths: cleanedOverrides,
       github_token: githubToken.trim() ? githubToken.trim() : null,
       details_view_mode: detailsViewMode,
       game_flavor: gameFlavor,
@@ -97,12 +150,12 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
-          {/* WoW Path Section */}
+          {/* WoW Root Directory Section */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
                 <Folder size={14} className="text-amber-400" />
-                World of Warcraft Directory
+                World of Warcraft Root Directory
               </label>
               <button
                 type="button"
@@ -115,26 +168,102 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
               </button>
             </div>
             <p className="text-[11px] text-slate-400">
-              Point to your <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">_retail_</code> or{' '}
-              <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">_classic_</code> folder.
+              Select your main <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">World of Warcraft</code> folder (auto-detects{' '}
+              <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">_retail_</code>,{' '}
+              <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">_forever_</code>,{' '}
+              <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">_classic_era_</code>, and{' '}
+              <code className="text-amber-300 bg-[#0d0f15] px-1 py-0.5 rounded">_classic_</code>).
             </p>
 
             <div className="flex gap-2">
               <input
                 type="text"
-                value={wowPath}
-                onChange={(e) => setWowPath(e.target.value)}
-                placeholder="e.g. C:\Program Files (x86)\World of Warcraft\_retail_"
+                value={wowRootPath}
+                onChange={(e) => setWowRootPath(e.target.value)}
+                placeholder="e.g. C:\Program Files (x86)\World of Warcraft"
                 className="flex-1 bg-[#0d0f15] border border-[#262c3d] rounded-xl px-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
               />
               <button
                 type="button"
-                onClick={handleBrowse}
+                onClick={handleBrowseRoot}
                 className="bg-[#202534] hover:bg-[#2b3245] text-white px-3.5 py-2 rounded-xl text-xs font-semibold border border-[#2e354a] flex items-center gap-1.5 shrink-0"
               >
                 <Folder size={14} />
                 Browse
               </button>
+            </div>
+          </div>
+
+          {/* Target Game Flavor & Per-Flavor Overrides */}
+          <div className="space-y-3 pt-3 border-t border-[#262c3d]/60">
+            <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+              <Gamepad2 size={14} className="text-emerald-400" />
+              Active Game Flavor & Custom Folder Overrides
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              {FLAVOR_OPTIONS.map((opt) => {
+                const info = detectedFlavors.find((f) => f.id === opt.id);
+                const isSelected = gameFlavor === opt.id;
+                const isDetected = Boolean(info?.detected);
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setGameFlavor(opt.id)}
+                    className={`p-2.5 rounded-xl text-left border transition-colors ${
+                      isSelected
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/50'
+                        : 'bg-[#0d0f15] text-slate-300 border-[#262c3d] hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold">{opt.label}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                          isDetected
+                            ? 'bg-emerald-500/15 text-emerald-400'
+                            : 'bg-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {isDetected ? 'Detected' : 'Not Found'}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 font-mono">
+                      {opt.folder} • {opt.hint}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Optional per-flavor override inputs */}
+            <div className="space-y-2 pt-1">
+              <p className="text-[11px] text-slate-400">
+                Optional custom path overrides (leave blank to auto-resolve from WoW Root):
+              </p>
+              {FLAVOR_OPTIONS.map((opt) => (
+                <div key={opt.id} className="flex items-center gap-2">
+                  <span className="w-28 text-[11px] font-semibold text-slate-300 shrink-0 truncate">
+                    {opt.label}
+                  </span>
+                  <input
+                    type="text"
+                    value={flavorPaths[opt.id] || ''}
+                    onChange={(e) =>
+                      setFlavorPaths((prev) => ({ ...prev, [opt.id]: e.target.value }))
+                    }
+                    placeholder={`Auto (${opt.folder})`}
+                    className="flex-1 bg-[#0d0f15] border border-[#262c3d] rounded-lg px-3 py-1.5 text-[11px] text-white placeholder-slate-600 focus:outline-none focus:border-amber-500 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleBrowseFlavorOverride(opt.id, opt.label)}
+                    className="bg-[#202534] hover:bg-[#2b3245] text-slate-300 px-2.5 py-1.5 rounded-lg text-[11px] border border-[#2e354a] shrink-0"
+                  >
+                    Browse
+                  </button>
+                </div>
+              ))}
             </div>
           </div>
 
@@ -177,48 +306,7 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
             </div>
           </div>
 
-          {/* Target Game Branch */}
-          <div className="space-y-2 pt-3 border-t border-[#262c3d]/60">
-            <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-              <Gamepad2 size={14} className="text-emerald-400" />
-              Game Version Preference
-            </label>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setGameFlavor('retail')}
-                className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold border transition-colors ${
-                  gameFlavor === 'retail'
-                    ? 'bg-purple-500/15 text-purple-400 border-purple-500/40'
-                    : 'bg-[#0d0f15] text-slate-400 border-[#262c3d]'
-                }`}
-              >
-                Retail (11.x)
-              </button>
-              <button
-                type="button"
-                onClick={() => setGameFlavor('forever')}
-                className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold border transition-colors ${
-                  gameFlavor === 'forever'
-                    ? 'bg-amber-500/15 text-amber-400 border-amber-500/40'
-                    : 'bg-[#0d0f15] text-slate-400 border-[#262c3d]'
-                }`}
-              >
-                WoW Forever (12.x)
-              </button>
-              <button
-                type="button"
-                onClick={() => setGameFlavor('all')}
-                className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold border transition-colors ${
-                  gameFlavor === 'all'
-                    ? 'bg-cyan-500/15 text-cyan-400 border-cyan-500/40'
-                    : 'bg-[#0d0f15] text-slate-400 border-[#262c3d]'
-                }`}
-              >
-                All Branches
-              </button>
-            </div>
-          </div>
+
 
           {/* Auto-Update Addons Section */}
           <div className="space-y-2 pt-3 border-t border-[#262c3d]/60">
@@ -251,12 +339,31 @@ export const SettingsModal: React.FC<Props> = ({ isOpen, onClose, settings, onSa
 
           {/* GitHub Token Section */}
           <div className="space-y-2 pt-3 border-t border-[#262c3d]/60">
-            <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-              <Key size={14} className="text-purple-400" />
-              GitHub Personal Access Token (Optional)
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                <Key size={14} className="text-purple-400" />
+                GitHub Personal Access Token (Optional)
+              </label>
+              {rateLimit && rateLimit.remaining != null && rateLimit.limit != null && (
+                <span
+                  className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
+                    rateLimit.remaining <= 10
+                      ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
+                      : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                  }`}
+                  title={
+                    rateLimit.reset_at
+                      ? `Resets at ${new Date(rateLimit.reset_at * 1000).toLocaleTimeString()}`
+                      : undefined
+                  }
+                >
+                  API Quota: {rateLimit.remaining}/{rateLimit.limit}
+                  {rateLimit.authenticated ? ' (PAT)' : ''}
+                </span>
+              )}
+            </div>
             <p className="text-[11px] text-slate-400">
-              Only required if your custom addon repo is <strong>Private</strong>.
+              Raises GitHub API quota from <strong>60</strong> to <strong>5,000 req/hr</strong> and enables private addon repositories. ETag caching is active automatically.
             </p>
             <input
               type="password"

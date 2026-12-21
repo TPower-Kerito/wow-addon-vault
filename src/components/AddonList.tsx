@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import type { Addon } from '../types';
+import type { Addon, GameFlavor } from '../types';
 import {
   Search,
   CheckCircle2,
@@ -20,6 +20,13 @@ import {
   Square,
   ChevronDown,
   ChevronRight,
+  Clock,
+  AlertCircle,
+  EyeOff,
+  Eye,
+  ShieldCheck,
+  AlertTriangle,
+  Link2,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
 import { AddonContextMenu } from './AddonContextMenu';
@@ -31,35 +38,57 @@ type SortOrder = 'asc' | 'desc';
 
 interface Props {
   addons: Addon[];
+  gameFlavor: GameFlavor;
   installingId: string | null;
+  queuedIds: Set<string>;
+  failedIds: Record<string, string>;
   onInstallOrUpdate: (id: string) => void;
+  onBatchUpdate: (ids: string[]) => void;
   onDelete: (id: string) => void;
   onOpenAddModal: () => void;
-  onSelectAddon?: (slug: string) => void;
+  onSelectAddon?: (addonId: string) => void;
   onUpdateAddon?: (updated: Addon) => void;
+  onAdoptAddon?: (addonId: string, managed: boolean) => void;
+  onToggleHidden?: (addonId: string, hidden: boolean) => void;
   onUpdateAll?: () => void;
   updatingAll?: boolean;
   autoUpdateEnabled?: boolean;
   onToggleAutoUpdate?: () => void;
-  showToast?: (msg: string) => void;
+  onRequestConfirm: (opts: {
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  }) => void;
+  showToast?: (msg: string, type?: 'info' | 'error') => void;
 }
 
 export const AddonList: React.FC<Props> = ({
   addons,
+  gameFlavor,
   installingId,
+  queuedIds,
+  failedIds,
   onInstallOrUpdate,
+  onBatchUpdate,
   onDelete,
   onOpenAddModal,
   onSelectAddon,
   onUpdateAddon,
+  onAdoptAddon,
+  onToggleHidden,
   onUpdateAll,
   updatingAll = false,
   autoUpdateEnabled = false,
   onToggleAutoUpdate,
+  onRequestConfirm,
   showToast = () => {},
 }) => {
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<'all' | 'updates' | 'github' | 'wago' | 'ignored'>('all');
+  const [filter, setFilter] = useState<
+    'all' | 'updates' | 'github' | 'wago' | 'wowi' | 'tukui' | 'ignored' | 'external' | 'hidden'
+  >('all');
 
   // View Mode with localStorage persistence
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
@@ -107,15 +136,34 @@ export const AddonList: React.FC<Props> = ({
     }));
   };
 
+  const isExternalAddon = (addon: Addon) => addon.managed === false || addon.source === 'local';
+
   const isAddonUpdatable = (addon: Addon) => {
-    if (addon.ignored) return false;
+    if (addon.ignored || addon.hidden || isExternalAddon(addon)) return false;
     if (!addon.latest_version || addon.latest_version === '-' || addon.latest_version === 'none') return false;
     return Boolean(addon.has_update);
   };
 
+  const managedVisible = useMemo(
+    () => addons.filter((a) => !a.hidden && !isExternalAddon(a)),
+    [addons]
+  );
+  const externalVisible = useMemo(
+    () => addons.filter((a) => !a.hidden && isExternalAddon(a)),
+    [addons]
+  );
+  const hiddenAddons = useMemo(() => addons.filter((a) => Boolean(a.hidden)), [addons]);
+
   // Filter & Search
   const filtered = useMemo(() => {
-    return addons.filter((addon) => {
+    const baseList =
+      filter === 'external'
+        ? externalVisible
+        : filter === 'hidden'
+        ? hiddenAddons
+        : managedVisible;
+
+    return baseList.filter((addon) => {
       const matchSearch =
         addon.name.toLowerCase().includes(search.toLowerCase()) ||
         addon.author.toLowerCase().includes(search.toLowerCase()) ||
@@ -126,11 +174,13 @@ export const AddonList: React.FC<Props> = ({
       if (filter === 'updates') return isAddonUpdatable(addon);
       if (filter === 'github') return addon.source === 'github';
       if (filter === 'wago') return addon.source === 'wago';
+      if (filter === 'wowi') return addon.source === 'wowi';
+      if (filter === 'tukui') return addon.source === 'tukui';
       if (filter === 'ignored') return Boolean(addon.ignored);
 
       return true;
     });
-  }, [addons, search, filter]);
+  }, [managedVisible, externalVisible, hiddenAddons, search, filter]);
 
   // Sort filtered list: CurseForge style (Updatable addons ALWAYS at the very top)
   const sorted = useMemo(() => {
@@ -159,10 +209,49 @@ export const AddonList: React.FC<Props> = ({
     });
   }, [filtered, sortField, sortOrder]);
 
-  const updateCount = addons.filter(isAddonUpdatable).length;
-  const githubCount = addons.filter((a) => a.source === 'github').length;
-  const wagoCount = addons.filter((a) => a.source === 'wago').length;
-  const ignoredCount = addons.filter((a) => a.ignored).length;
+  const updateCount = managedVisible.filter(isAddonUpdatable).length;
+  const githubCount = managedVisible.filter((a) => a.source === 'github').length;
+  const wagoCount = managedVisible.filter((a) => a.source === 'wago').length;
+  const wowiCount = managedVisible.filter((a) => a.source === 'wowi').length;
+  const tukuiCount = managedVisible.filter((a) => a.source === 'tukui').length;
+  const ignoredCount = managedVisible.filter((a) => a.ignored).length;
+  const externalCount = externalVisible.length;
+  const hiddenCount = hiddenAddons.length;
+
+  const renderSourceBadge = (source: string) => {
+    switch (source) {
+      case 'github':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-400 border border-purple-500/20">
+            GitHub
+          </span>
+        );
+      case 'wowi':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+            WoWInterface
+          </span>
+        );
+      case 'tukui':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20">
+            Tukui
+          </span>
+        );
+      case 'wago':
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-400 border border-cyan-500/20">
+            Wago
+          </span>
+        );
+      default:
+        return (
+          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-700/60 text-slate-300 border border-slate-600/60">
+            Local
+          </span>
+        );
+    }
+  };
 
   // Selection handlers
   const handleSelectAll = () => {
@@ -196,6 +285,62 @@ export const AddonList: React.FC<Props> = ({
     });
   };
 
+  // Format numeric WoW TOC interface (e.g. 120100 -> "12.1.0", 16001 -> "1.60.1")
+  const formatTocPatch = (raw: string): string => {
+    const n = parseInt(raw, 10);
+    if (Number.isNaN(n) || n < 10000) return raw;
+    const major = Math.floor(n / 10000);
+    const minor = Math.floor((n % 10000) / 100);
+    const patch = n % 100;
+    return `${major}.${minor}.${patch}`;
+  };
+
+  // Helper for rendering `.toc` Interface Compatibility Badge
+  const renderInterfaceBadge = (addon: Addon) => {
+    const ifaces = addon.interface_versions;
+    if (!ifaces || ifaces.length === 0) return null;
+
+    const isCompatible = ifaces.some((iv) => {
+      const n = parseInt(iv, 10);
+      if (Number.isNaN(n)) return false;
+      if (gameFlavor === 'retail') return n >= 100000 && n < 140000;
+      if (gameFlavor === 'forever') return n >= 16000 && n < 17000;
+      if (gameFlavor === 'classic_era') return n >= 11300 && n < 12000;
+      if (gameFlavor === 'classic') return n >= 20000 && n < 60000;
+      return false;
+    });
+
+    const primary = ifaces[ifaces.length - 1];
+    const readable = formatTocPatch(primary);
+    return (
+      <span
+        className={`text-[9px] font-mono px-1.5 py-0.5 rounded border shrink-0 ${
+          isCompatible
+            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+            : 'bg-amber-500/10 text-amber-400 border-amber-500/25'
+        }`}
+        title={`Patch ${readable} (TOC ${ifaces.join(', ')}) — ${
+          isCompatible ? 'Compatible with active flavor' : 'Check flavor compatibility'
+        }`}
+      >
+        {readable}
+      </span>
+    );
+  };
+
+  const renderCheckErrorBadge = (addon: Addon) => {
+    if (!addon.last_check_error) return null;
+    return (
+      <span
+        className="text-[9px] font-semibold px-1.5 py-0.5 rounded border bg-rose-500/15 text-rose-300 border-rose-500/35 flex items-center gap-1 shrink-0"
+        title={`Update check failed: ${addon.last_check_error}`}
+      >
+        <AlertTriangle size={10} />
+        Check Error
+      </span>
+    );
+  };
+
   // Helper for rendering Addon Icon / Avatar
   const renderAvatar = (addon: Addon, sizeClass = 'w-9 h-9 text-xs') => {
     if (addon.image_url) {
@@ -224,10 +369,56 @@ export const AddonList: React.FC<Props> = ({
     );
   };
 
-  // Helper for rendering Action Button
+  // Helper for rendering Action Button (with Queued / Updating / Error states)
   const renderActionButton = (addon: Addon, compact = false) => {
     const isBusy = installingId === addon.id;
+    const isQueued = queuedIds.has(addon.id);
+    const failedMsg = failedIds[addon.id];
     const hasUpdate = isAddonUpdatable(addon);
+
+    if (isQueued && !isBusy) {
+      return (
+        <span
+          className={`bg-amber-500/15 text-amber-300 border border-amber-500/30 rounded-xl font-semibold flex items-center justify-center gap-1.5 select-none ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+        >
+          <Clock size={12} />
+          <span>Queued</span>
+        </span>
+      );
+    }
+
+    if (isBusy) {
+      return (
+        <span
+          className={`bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 rounded-xl font-bold flex items-center justify-center gap-1.5 select-none ${
+            compact ? 'px-3 py-1 text-xs' : 'px-4 py-2 text-xs'
+          }`}
+        >
+          <Loader2 size={13} className="animate-spin" />
+          <span>Updating...</span>
+        </span>
+      );
+    }
+
+    if (failedMsg) {
+      return (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onInstallOrUpdate(addon.id);
+          }}
+          title={failedMsg}
+          className={`bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/40 rounded-xl font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+        >
+          <AlertCircle size={12} />
+          <span>Retry</span>
+        </button>
+      );
+    }
 
     if (hasUpdate) {
       return (
@@ -241,12 +432,7 @@ export const AddonList: React.FC<Props> = ({
             compact ? 'px-3 py-1 text-xs' : 'px-4 py-2 text-xs'
           }`}
         >
-          {isBusy ? (
-            <>
-              <Loader2 size={13} className="animate-spin" />
-              <span>Updating...</span>
-            </>
-          ) : addon.installed_version ? (
+          {addon.installed_version ? (
             <>
               <ArrowUpCircle size={13} />
               <span>Update</span>
@@ -273,6 +459,90 @@ export const AddonList: React.FC<Props> = ({
       );
     }
 
+    if (addon.hidden) {
+      return (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleHidden && onToggleHidden(addon.id, false);
+          }}
+          className={`bg-[#1d222f] hover:bg-amber-500/15 hover:text-amber-300 text-slate-300 rounded-xl font-medium border border-[#2b3347] transition-colors flex items-center justify-center gap-1.5 ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+          title="Restore this addon to your list"
+        >
+          <Eye size={12} />
+          <span>Unhide</span>
+        </button>
+      );
+    }
+
+    if (isExternalAddon(addon)) {
+      return (
+        <div className="flex items-center gap-1.5">
+          {addon.source !== 'local' && onAdoptAddon ? (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onAdoptAddon(addon.id, true);
+              }}
+              className={`bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 rounded-xl font-semibold border border-emerald-500/35 transition-colors flex items-center justify-center gap-1 ${
+                compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+              }`}
+              title="Adopt into Managed addons"
+            >
+              <ShieldCheck size={12} />
+              <span>Adopt</span>
+            </button>
+          ) : (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                setAddonToLink(addon);
+              }}
+              className={`bg-[#1d222f] hover:bg-cyan-500/15 hover:text-cyan-300 text-cyan-200 rounded-xl font-medium border border-cyan-500/30 transition-colors flex items-center justify-center gap-1 ${
+                compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+              }`}
+              title="Link & Adopt this external addon to GitHub, Wago, WoWInterface, or Tukui"
+            >
+              <Link2 size={12} />
+              <span>Adopt / Link</span>
+            </button>
+          )}
+          {onToggleHidden && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleHidden(addon.id, true);
+              }}
+              className="p-1.5 rounded-xl bg-[#1d222f] hover:bg-slate-700 text-slate-400 hover:text-white border border-[#2b3347] transition-colors"
+              title="Hide this external folder"
+            >
+              <EyeOff size={12} />
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    if (addon.last_check_error) {
+      return (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            setAddonToLink(addon);
+          }}
+          title={`Update check failed: ${addon.last_check_error} — Click to repair/link source`}
+          className={`bg-rose-500/15 hover:bg-cyan-500/20 text-rose-300 hover:text-cyan-200 border border-rose-500/40 hover:border-cyan-500/40 rounded-xl font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+            compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+          }`}
+        >
+          <Link2 size={12} />
+          <span>Link Source</span>
+        </button>
+      );
+    }
+
     return (
       <button
         onClick={(e) => {
@@ -285,11 +555,7 @@ export const AddonList: React.FC<Props> = ({
         }`}
         title="Reinstall or check files"
       >
-        {isBusy ? (
-          <Loader2 size={12} className="animate-spin" />
-        ) : (
-          <CheckCircle2 size={12} className="text-emerald-400" />
-        )}
+        <CheckCircle2 size={12} className="text-emerald-400" />
         <span>Up to date</span>
       </button>
     );
@@ -298,21 +564,96 @@ export const AddonList: React.FC<Props> = ({
   return (
     <div className="space-y-4">
       {/* Search, Filter & View Modes Toolbar */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-[#161922] p-3 rounded-2xl border border-[#262c3d] shadow-lg">
-        {/* Left: Search Input */}
-        <div className="relative flex-1 min-w-[220px]">
-          <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search installed addons..."
-            className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
-          />
+      <div className="flex flex-col gap-3 bg-[#161922] p-3 rounded-2xl border border-[#262c3d] shadow-lg">
+        {/* Row 1: Search Input + Auto-Update Toggle + View Modes */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          {/* Left: Search Input */}
+          <div className="relative flex-1 min-w-[200px]">
+            <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search installed addons..."
+              className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
+            />
+          </div>
+
+          {/* Right: Auto-Update Quick Toggle & View Mode Toggle Buttons */}
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            {onToggleAutoUpdate && (
+              <button
+                onClick={onToggleAutoUpdate}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-all ${
+                  autoUpdateEnabled
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/40 shadow-sm shadow-amber-500/10'
+                    : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white'
+                }`}
+                title="Toggle automatic updates for managed addons"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    autoUpdateEnabled ? 'bg-amber-400 animate-ping' : 'bg-slate-600'
+                  }`}
+                />
+                <span>Auto-Update: {autoUpdateEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+            )}
+
+            <div className="flex items-center gap-1 bg-[#0d0f15] p-1 rounded-xl border border-[#262c3d]">
+              <button
+                onClick={() => handleSetViewMode('table')}
+                title="Table View (Columns)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'table'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <LayoutList size={16} />
+              </button>
+
+              <button
+                onClick={() => handleSetViewMode('list')}
+                title="List View (Detailed Cards)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'list'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <List size={16} />
+              </button>
+
+              <button
+                onClick={() => handleSetViewMode('tiles')}
+                title="Tiles View (Grid)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'tiles'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <LayoutGrid size={16} />
+              </button>
+
+              <button
+                onClick={() => handleSetViewMode('grouped')}
+                title="Grouped View (By Status)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'grouped'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <Layers size={16} />
+              </button>
+            </div>
+          </div>
         </div>
 
-        {/* Center: Filter Pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 scrollbar-none">
+        {/* Row 2: Filter Pills (wrapped cleanly so External & Hidden are never clipped) */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#242b3d]/70">
           <button
             onClick={() => setFilter('all')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
@@ -321,7 +662,7 @@ export const AddonList: React.FC<Props> = ({
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            All ({addons.length})
+            Managed ({managedVisible.length})
           </button>
 
           <button
@@ -357,6 +698,32 @@ export const AddonList: React.FC<Props> = ({
             Wago ({wagoCount})
           </button>
 
+          {wowiCount > 0 && (
+            <button
+              onClick={() => setFilter('wowi')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'wowi'
+                  ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              WoWI ({wowiCount})
+            </button>
+          )}
+
+          {tukuiCount > 0 && (
+            <button
+              onClick={() => setFilter('tukui')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'tukui'
+                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Tukui ({tukuiCount})
+            </button>
+          )}
+
           {ignoredCount > 0 && (
             <button
               onClick={() => setFilter('ignored')}
@@ -369,80 +736,34 @@ export const AddonList: React.FC<Props> = ({
               Ignored ({ignoredCount})
             </button>
           )}
-        </div>
 
-        {/* Right: Auto-Update Quick Toggle & View Mode Toggle Buttons */}
-        <div className="flex items-center gap-2 shrink-0 self-end lg:self-center">
-          {/* Quick Auto-Update Switch */}
-          {onToggleAutoUpdate && (
+          {externalCount > 0 && (
             <button
-              onClick={onToggleAutoUpdate}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-all ${
-                autoUpdateEnabled
-                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40 shadow-sm shadow-amber-500/10'
-                  : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white'
+              onClick={() => setFilter('external')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'external'
+                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                  : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="Toggle automatic updates for all addons"
+              title="External / Unmanaged folders not auto-updated"
             >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  autoUpdateEnabled ? 'bg-amber-400 animate-ping' : 'bg-slate-600'
-                }`}
-              />
-              <span>Auto-Update: {autoUpdateEnabled ? 'ON' : 'OFF'}</span>
+              External ({externalCount})
             </button>
           )}
 
-          {/* View Mode Buttons (CurseForge style) */}
-          <div className="flex items-center gap-1 bg-[#0d0f15] p-1 rounded-xl border border-[#262c3d]">
+          {hiddenCount > 0 && (
             <button
-              onClick={() => handleSetViewMode('table')}
-              title="Table View (CurseForge Columns)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'table'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+              onClick={() => setFilter('hidden')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors flex items-center gap-1.5 ${
+                filter === 'hidden'
+                  ? 'bg-slate-700 text-slate-200 border border-slate-600'
+                  : 'text-slate-500 hover:text-slate-300'
               }`}
+              title="Hidden addons"
             >
-              <LayoutList size={16} />
+              Hidden ({hiddenCount})
             </button>
-
-            <button
-              onClick={() => handleSetViewMode('list')}
-              title="List View (Detailed Cards)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'list'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <List size={16} />
-            </button>
-
-            <button
-              onClick={() => handleSetViewMode('tiles')}
-              title="Tiles View (Grid)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'tiles'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <LayoutGrid size={16} />
-            </button>
-
-            <button
-              onClick={() => handleSetViewMode('grouped')}
-              title="Grouped View (By Status)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'grouped'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <Layers size={16} />
-            </button>
-          </div>
+          )}
         </div>
       </div>
 
@@ -499,10 +820,12 @@ export const AddonList: React.FC<Props> = ({
           <div className="flex items-center gap-2">
             <button
               onClick={() => {
-                selectedIds.forEach((id) => onInstallOrUpdate(id));
+                const ids = Array.from(selectedIds);
                 setSelectedIds(new Set());
+                onBatchUpdate(ids);
               }}
-              className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold px-3 py-1 rounded-lg transition-colors flex items-center gap-1.5"
+              disabled={updatingAll}
+              className="bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold px-3 py-1 rounded-lg transition-colors flex items-center gap-1.5"
             >
               <ArrowUpCircle size={13} />
               Update Selected
@@ -617,13 +940,11 @@ export const AddonList: React.FC<Props> = ({
                   <tbody className="divide-y divide-[#202636]">
                     {sorted.map((addon) => {
                       const isSelected = selectedIds.has(addon.id);
-                      const targetSlug =
-                        addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
                       return (
                         <tr
                           key={addon.id}
-                          onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                          onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                           onContextMenu={(e) => handleContextMenu(e, addon)}
                           className={`hover:bg-[#1a1e2b] transition-colors cursor-pointer group ${
                             isSelected ? 'bg-amber-500/5' : ''
@@ -648,9 +969,13 @@ export const AddonList: React.FC<Props> = ({
                             <div className="flex items-center gap-3">
                               {renderAvatar(addon, 'w-8 h-8 text-[11px]')}
                               <div className="min-w-0 flex-1">
-                                <p className="font-bold text-white group-hover:text-amber-400 transition-colors truncate">
-                                  {addon.name}
-                                </p>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <p className="font-bold text-white group-hover:text-amber-400 transition-colors truncate">
+                                    {addon.name}
+                                  </p>
+                                  {renderInterfaceBadge(addon)}
+                                  {renderCheckErrorBadge(addon)}
+                                </div>
                                 <p className="text-[10px] text-slate-500 truncate font-mono">
                                   {addon.folders[0] || addon.id.replace('local:', '')}
                                 </p>
@@ -675,15 +1000,7 @@ export const AddonList: React.FC<Props> = ({
 
                           {/* Source */}
                           <td className="py-2.5 px-3">
-                            <span
-                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                                addon.source === 'github'
-                                  ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
-                                  : 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/20'
-                              }`}
-                            >
-                              {addon.source === 'github' ? 'GitHub' : 'Wago'}
-                            </span>
+                            {renderSourceBadge(addon.source)}
                           </td>
 
                           {/* Author */}
@@ -715,13 +1032,11 @@ export const AddonList: React.FC<Props> = ({
             <div className="space-y-2.5">
               {sorted.map((addon) => {
                 const isSelected = selectedIds.has(addon.id);
-                const targetSlug =
-                  addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
                 return (
                   <div
                     key={addon.id}
-                    onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                    onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                     onContextMenu={(e) => handleContextMenu(e, addon)}
                     className={`p-4 rounded-2xl bg-[#161922] border border-[#262c3d] hover:border-[#384259] hover:bg-[#1a1e29] transition-all flex flex-col md:flex-row md:items-center justify-between gap-4 group cursor-pointer ${
                       isSelected ? 'ring-1 ring-amber-500/40 bg-amber-500/5' : ''
@@ -750,17 +1065,11 @@ export const AddonList: React.FC<Props> = ({
                             {addon.name}
                           </h3>
 
-                          <span
-                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
-                              addon.source === 'github'
-                                ? 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
-                                : 'bg-cyan-500/10 text-cyan-400 border border-cyan-500/20'
-                            }`}
-                          >
-                            {addon.source === 'github' ? 'GitHub' : 'Wago.io'}
-                          </span>
+                          {renderSourceBadge(addon.source)}
 
                           <span className="text-[11px] text-slate-400">by {addon.author}</span>
+                          {renderInterfaceBadge(addon)}
+                          {renderCheckErrorBadge(addon)}
                         </div>
 
                         {addon.summary && (
@@ -829,13 +1138,11 @@ export const AddonList: React.FC<Props> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
               {sorted.map((addon) => {
                 const isSelected = selectedIds.has(addon.id);
-                const targetSlug =
-                  addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
 
                 return (
                   <div
                     key={addon.id}
-                    onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                    onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                     onContextMenu={(e) => handleContextMenu(e, addon)}
                     className={`p-3.5 rounded-2xl bg-[#161922] border border-[#262c3d] hover:border-amber-500/40 hover:bg-[#1a1e29] transition-all flex flex-col justify-between gap-3 group cursor-pointer relative shadow-lg ${
                       isSelected ? 'ring-2 ring-amber-500/50 bg-amber-500/5' : ''
@@ -947,12 +1254,10 @@ export const AddonList: React.FC<Props> = ({
                       {!isCollapsed && (
                         <div className="divide-y divide-[#202636]">
                           {group.items.map((addon) => {
-                            const targetSlug =
-                              addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
                             return (
                               <div
                                 key={addon.id}
-                                onClick={() => onSelectAddon && onSelectAddon(targetSlug)}
+                                onClick={() => onSelectAddon && onSelectAddon(addon.id)}
                                 onContextMenu={(e) => handleContextMenu(e, addon)}
                                 className="px-4 py-2.5 flex items-center justify-between gap-4 hover:bg-[#1a1e2b] transition-colors cursor-pointer group"
                               >
@@ -1016,6 +1321,9 @@ export const AddonList: React.FC<Props> = ({
           onOpenLinkSource={(addon) => {
             setAddonToLink(addon);
           }}
+          onAdoptAddon={onAdoptAddon}
+          onToggleHidden={onToggleHidden}
+          onRequestConfirm={onRequestConfirm}
           showToast={showToast}
         />
       )}

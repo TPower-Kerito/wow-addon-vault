@@ -14,6 +14,8 @@ import {
   ChevronRight,
   Check,
   Link2,
+  EyeOff,
+  ShieldCheck,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -27,7 +29,16 @@ interface Props {
   onDelete: (addonId: string) => void;
   onUpdateAddon: (updated: Addon) => void;
   onOpenLinkSource: (addon: Addon) => void;
-  showToast: (msg: string) => void;
+  onAdoptAddon?: (addonId: string, managed: boolean) => void;
+  onToggleHidden?: (addonId: string, hidden: boolean) => void;
+  onRequestConfirm: (opts: {
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  }) => void;
+  showToast: (msg: string, type?: 'info' | 'error') => void;
 }
 
 export const AddonContextMenu: React.FC<Props> = ({
@@ -40,6 +51,9 @@ export const AddonContextMenu: React.FC<Props> = ({
   onDelete,
   onUpdateAddon,
   onOpenLinkSource,
+  onAdoptAddon,
+  onToggleHidden,
+  onRequestConfirm,
   showToast,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -72,13 +86,33 @@ export const AddonContextMenu: React.FC<Props> = ({
   const adjustedX = Math.min(x, window.innerWidth - menuWidth - 10);
   const adjustedY = Math.min(y, window.innerHeight - menuHeight - 10);
 
-  const targetSlug = addon.wago_slug || addon.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
-  const addonUrl =
-    addon.source === 'github'
-      ? `https://github.com/${addon.repo || ''}`
-      : `https://addons.wago.io/addons/${addon.wago_slug || targetSlug}`;
+  const getAddonExternalUrl = (): string | null => {
+    if (addon.source === 'github' && addon.repo) {
+      return `https://github.com/${addon.repo}`;
+    }
+    if (addon.source === 'tukui') {
+      const slug = addon.id.replace(/^tukui:/, '');
+      return `https://www.tukui.org/addons.php?id=${slug}`;
+    }
+    if (addon.source === 'wowi') {
+      const wid = addon.wowi_id || addon.id.replace(/^wowi:/, '');
+      return `https://www.wowinterface.com/downloads/info${wid}.html`;
+    }
+    if (addon.source === 'wago') {
+      const slug = addon.wago_slug || addon.id.replace(/^wago:/, '');
+      return `https://addons.wago.io/addons/${slug}`;
+    }
+    return null;
+  };
+
+  const addonUrl = getAddonExternalUrl();
 
   const handleCopyLink = async () => {
+    if (!addonUrl) {
+      showToast('This addon is local-only. Link a remote source first to share its URL.', 'error');
+      onClose();
+      return;
+    }
     try {
       await navigator.clipboard.writeText(addonUrl);
       showToast('Copied addon link to clipboard! 📋');
@@ -92,24 +126,27 @@ export const AddonContextMenu: React.FC<Props> = ({
     try {
       await invoke('open_addon_folder', { addonId: addon.id });
     } catch (err: any) {
-      alert(`Could not open folder: ${err}`);
+      showToast(`Could not open folder: ${err}`, 'error');
     }
     onClose();
   };
 
-  const handleDeleteSavedVariables = async () => {
-    const confirmed = window.confirm(
-      `⚠️ Reset Settings (SavedVariables) for "${addon.name}"?\n\nThis will remove all saved configurations in your WTF folder for this addon and reset it to default in-game. Your addon files will remain installed.`
-    );
-    if (!confirmed) return;
-
-    try {
-      const count = await invoke<number>('delete_addon_saved_variables', { addonId: addon.id });
-      showToast(`Removed ${count} SavedVariable file(s) for ${addon.name}! 🧹`);
-    } catch (err: any) {
-      alert(`Error cleaning saved variables: ${err}`);
-    }
+  const handleDeleteSavedVariables = () => {
     onClose();
+    onRequestConfirm({
+      title: 'Reset Addon Settings (SavedVariables)',
+      message: `Reset SavedVariables for "${addon.name}"?\n\nThis will remove all saved configurations in your WTF folder for this addon and reset it to default in-game. Your addon files will remain installed.`,
+      confirmLabel: 'Reset Settings',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          const count = await invoke<number>('delete_addon_saved_variables', { addonId: addon.id });
+          showToast(`Removed ${count} SavedVariable file(s) for ${addon.name}! 🧹`);
+        } catch (err: any) {
+          showToast(`Error cleaning saved variables: ${err}`, 'error');
+        }
+      },
+    });
   };
 
   const handleToggleIgnore = async (ignored: boolean) => {
@@ -121,7 +158,7 @@ export const AddonContextMenu: React.FC<Props> = ({
       onUpdateAddon(updated);
       showToast(ignored ? `Ignored updates for ${addon.name}` : `Enabled updates for ${addon.name}`);
     } catch (err: any) {
-      alert(`Error updating setting: ${err}`);
+      showToast(`Error updating setting: ${err}`, 'error');
     }
     onClose();
   };
@@ -135,7 +172,7 @@ export const AddonContextMenu: React.FC<Props> = ({
       onUpdateAddon(updated);
       showToast(`Set release channel to ${channel.toUpperCase()} for ${addon.name}`);
     } catch (err: any) {
-      alert(`Error setting release channel: ${err}`);
+      showToast(`Error setting release channel: ${err}`, 'error');
     }
     onClose();
   };
@@ -170,7 +207,7 @@ export const AddonContextMenu: React.FC<Props> = ({
       {/* View Addon */}
       <button
         onClick={() => {
-          onSelectAddon(targetSlug);
+          onSelectAddon(addon.id);
           onClose();
         }}
         className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-amber-500/15 hover:text-amber-300 text-left transition-colors"
@@ -195,6 +232,33 @@ export const AddonContextMenu: React.FC<Props> = ({
           {addon.source || 'unlinked'}
         </span>
       </button>
+
+      {/* Adopt / Unmanage & Hide / Unhide */}
+      {onAdoptAddon && addon.source !== 'local' && (
+        <button
+          onClick={() => {
+            onAdoptAddon(addon.id, addon.managed === false);
+            onClose();
+          }}
+          className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-emerald-500/15 hover:text-emerald-300 text-left transition-colors"
+        >
+          <ShieldCheck size={14} className="text-emerald-400" />
+          <span>{addon.managed === false ? 'Adopt into Managed' : 'Move to External'}</span>
+        </button>
+      )}
+
+      {onToggleHidden && (
+        <button
+          onClick={() => {
+            onToggleHidden(addon.id, !addon.hidden);
+            onClose();
+          }}
+          className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-slate-700/60 text-slate-300 hover:text-white text-left transition-colors"
+        >
+          <EyeOff size={14} className="text-slate-400" />
+          <span>{addon.hidden ? 'Unhide Addon' : 'Hide Addon'}</span>
+        </button>
+      )}
 
       <div className="my-1 border-t border-[#242b3d]" />
 
@@ -311,7 +375,7 @@ export const AddonContextMenu: React.FC<Props> = ({
       {/* View Changelogs */}
       <button
         onClick={() => {
-          onSelectAddon(targetSlug);
+          onSelectAddon(addon.id);
           onClose();
         }}
         className="w-full px-3 py-2 flex items-center gap-2.5 hover:bg-amber-500/15 hover:text-amber-300 text-left transition-colors"

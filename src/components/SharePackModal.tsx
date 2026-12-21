@@ -1,5 +1,5 @@
-import React, { useState, useRef } from 'react';
-import type { Addon, AddonPack, AddonPackItem } from '../types';
+import React, { useState, useRef, useEffect } from 'react';
+import type { Addon, AddonPack, AddonPackItem, GameFlavor } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import {
   X,
@@ -12,6 +12,7 @@ import {
   Package,
   Loader2,
   AlertCircle,
+  AlertTriangle,
   Square,
   CheckSquare,
 } from 'lucide-react';
@@ -20,14 +21,16 @@ interface Props {
   isOpen: boolean;
   onClose: () => void;
   installedAddons: Addon[];
+  activeFlavor: GameFlavor;
   onAddonsUpdated: () => void;
-  showToast: (msg: string) => void;
+  showToast: (msg: string, type?: 'info' | 'error') => void;
 }
 
 export const SharePackModal: React.FC<Props> = ({
   isOpen,
   onClose,
   installedAddons,
+  activeFlavor,
   onAddonsUpdated,
   showToast,
 }) => {
@@ -35,15 +38,14 @@ export const SharePackModal: React.FC<Props> = ({
 
   // Export State
   const [packName, setPackName] = useState('My WoW Addon Pack');
-  const [selectedToExport, setSelectedToExport] = useState<Set<string>>(() => {
-    return new Set(installedAddons.map((a) => a.id));
-  });
+  const [selectedToExport, setSelectedToExport] = useState<Set<string>>(new Set());
   const [copied, setCopied] = useState(false);
 
   // Import State
   const [rawJson, setRawJson] = useState('');
   const [parsedPack, setParsedPack] = useState<AddonPack | null>(null);
   const [importSelected, setImportSelected] = useState<Set<number>>(new Set());
+  const [confirmFlavorMismatch, setConfirmFlavorMismatch] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [isInstalling, setIsInstalling] = useState(false);
   const [installProgress, setInstallProgress] = useState<{
@@ -53,6 +55,22 @@ export const SharePackModal: React.FC<Props> = ({
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const exportableAddons = installedAddons.filter(
+    (a) => !a.hidden && a.managed !== false && a.source !== 'local'
+  );
+
+  // Sync export selection every time modal opens (managed & non-hidden addons only)
+  useEffect(() => {
+    if (isOpen) {
+      const shareableIds = installedAddons
+        .filter((a) => !a.hidden && a.managed !== false && a.source !== 'local')
+        .map((a) => a.id);
+      setSelectedToExport(new Set(shareableIds));
+      setConfirmFlavorMismatch(false);
+      setImportError(null);
+    }
+  }, [isOpen, installedAddons]);
 
   if (!isOpen) return null;
 
@@ -67,31 +85,35 @@ export const SharePackModal: React.FC<Props> = ({
   };
 
   const toggleSelectAllExport = () => {
-    if (selectedToExport.size === installedAddons.length) {
+    if (selectedToExport.size === exportableAddons.length) {
       setSelectedToExport(new Set());
     } else {
-      setSelectedToExport(new Set(installedAddons.map((a) => a.id)));
+      setSelectedToExport(new Set(exportableAddons.map((a) => a.id)));
     }
   };
 
-  // Build the AddonPack object
+  // Build the AddonPack object (includes game_flavor and all 4 clean sources)
   const generatePackObject = (): AddonPack => {
-    const items: AddonPackItem[] = installedAddons
+    const items: AddonPackItem[] = exportableAddons
       .filter((a) => selectedToExport.has(a.id))
       .map((a) => {
         let src = a.source || 'wago';
         let repo = a.repo || null;
         let wago_slug = a.wago_slug || null;
         let tukui_slug: string | null = null;
+        let wowi_id: string | null = a.wowi_id || null;
 
         if (src === 'tukui' || a.id.startsWith('tukui:')) {
           src = 'tukui';
-          tukui_slug = a.id.replace('tukui:', '');
+          tukui_slug = a.id.replace(/^tukui:/, '');
+        } else if (src === 'wowi' || a.id.startsWith('wowi:')) {
+          src = 'wowi';
+          wowi_id = a.wowi_id || a.id.replace(/^wowi:/, '');
         } else if (src === 'github' || a.id.startsWith('github:')) {
           src = 'github';
-          repo = a.repo || a.id.replace('github:', '');
+          repo = a.repo || a.id.replace(/^github:/, '');
         } else if (!wago_slug) {
-          wago_slug = a.id.replace('wago:', '');
+          wago_slug = a.id.replace(/^wago:/, '');
         }
 
         return {
@@ -100,12 +122,14 @@ export const SharePackModal: React.FC<Props> = ({
           repo,
           wago_slug,
           tukui_slug,
+          wowi_id,
         };
       });
 
     return {
-      vault_version: '1.0.0',
+      vault_version: '2.0.0',
       name: packName.trim() || 'WoW Addon Pack',
+      game_flavor: activeFlavor,
       export_date: new Date().toISOString(),
       addons: items,
     };
@@ -115,7 +139,7 @@ export const SharePackModal: React.FC<Props> = ({
   const handleDownloadPack = () => {
     const pack = generatePackObject();
     if (pack.addons.length === 0) {
-      alert('Please select at least one addon to export.');
+      showToast('Please select at least one linked addon to export.', 'error');
       return;
     }
 
@@ -125,7 +149,7 @@ export const SharePackModal: React.FC<Props> = ({
     const a = document.createElement('a');
     a.href = url;
     const cleanFileName = pack.name.toLowerCase().replace(/[^a-z0-9]/g, '-');
-    a.download = `${cleanFileName || 'wow-addons'}-pack.json`;
+    a.download = `${cleanFileName || 'wow-addons'}-${activeFlavor}-pack.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast('Downloaded addon pack JSON file! 📦');
@@ -135,7 +159,7 @@ export const SharePackModal: React.FC<Props> = ({
   const handleCopyPackJson = async () => {
     const pack = generatePackObject();
     if (pack.addons.length === 0) {
-      alert('Please select at least one addon to export.');
+      showToast('Please select at least one linked addon to export.', 'error');
       return;
     }
 
@@ -146,7 +170,7 @@ export const SharePackModal: React.FC<Props> = ({
       showToast('Copied Addon Pack JSON to clipboard! 📋');
       setTimeout(() => setCopied(false), 2500);
     } catch {
-      alert('Could not copy to clipboard.');
+      showToast('Could not copy to clipboard.', 'error');
     }
   };
 
@@ -168,24 +192,27 @@ export const SharePackModal: React.FC<Props> = ({
   // Parse JSON string
   const parsePackJson = (raw: string) => {
     setImportError(null);
+    setConfirmFlavorMismatch(false);
     try {
       const parsed = JSON.parse(raw);
       if (!parsed || !Array.isArray(parsed.addons)) {
         throw new Error('Invalid Addon Pack format. Missing "addons" array.');
       }
       setParsedPack(parsed);
-      // Select all uninstalled addons by default, or all if none installed
+      // Select all uninstalled, downloadable addons by default
       const uninstalledIndices = new Set<number>();
       parsed.addons.forEach((item: AddonPackItem, idx: number) => {
+        if (item.source === 'local') return;
         const isInstalled = isItemInstalled(item);
         if (!isInstalled) {
           uninstalledIndices.add(idx);
         }
       });
 
-      // If all are already installed, select all
       if (uninstalledIndices.size === 0) {
-        parsed.addons.forEach((_: any, idx: number) => uninstalledIndices.add(idx));
+        parsed.addons.forEach((item: AddonPackItem, idx: number) => {
+          if (item.source !== 'local') uninstalledIndices.add(idx);
+        });
       }
 
       setImportSelected(uninstalledIndices);
@@ -202,6 +229,9 @@ export const SharePackModal: React.FC<Props> = ({
         return true;
       }
       if (item.source === 'tukui' && item.tukui_slug && a.id === `tukui:${item.tukui_slug}`) {
+        return true;
+      }
+      if (item.source === 'wowi' && item.wowi_id && (a.wowi_id === item.wowi_id || a.id === `wowi:${item.wowi_id}`)) {
         return true;
       }
       if (item.wago_slug && (a.wago_slug === item.wago_slug || a.id === `wago:${item.wago_slug}`)) {
@@ -239,10 +269,15 @@ export const SharePackModal: React.FC<Props> = ({
 
       try {
         let added: Addon;
-        if (item.source === 'github' && item.repo) {
+        if (item.source === 'local') {
+          failedCount++;
+          continue;
+        } else if (item.source === 'github' && item.repo) {
           added = await invoke<Addon>('add_addon_from_github', { repo: item.repo });
         } else if (item.source === 'tukui' && item.tukui_slug) {
           added = await invoke<Addon>('add_addon_from_tukui', { slug: item.tukui_slug });
+        } else if (item.source === 'wowi' && item.wowi_id) {
+          added = await invoke<Addon>('add_addon_from_wowi', { idOrUrl: item.wowi_id });
         } else if (item.wago_slug) {
           added = await invoke<Addon>('add_addon_from_wago', { slug: item.wago_slug });
         } else if (item.repo) {
@@ -253,8 +288,8 @@ export const SharePackModal: React.FC<Props> = ({
           added = await invoke<Addon>('add_addon_from_wago', { slug });
         }
 
-        // Install or update files
-        await invoke<Addon>('install_or_update', { addonId: added.id });
+        // Install or update files (skip duplicate metadata fetch)
+        await invoke<Addon>('install_or_update', { addonId: added.id, skipRefresh: true });
         successCount++;
       } catch (e) {
         console.error(`Failed to install pack item: ${item.name}`, e);
@@ -344,30 +379,40 @@ export const SharePackModal: React.FC<Props> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-300">
-                    Included Addons ({selectedToExport.size} of {installedAddons.length})
+                    Included Managed Addons ({selectedToExport.size} of {exportableAddons.length})
                   </span>
                   <button
                     type="button"
                     onClick={toggleSelectAllExport}
                     className="text-[11px] text-purple-400 hover:text-purple-300 transition-colors"
                   >
-                    {selectedToExport.size === installedAddons.length ? 'Deselect All' : 'Select All'}
+                    {selectedToExport.size === exportableAddons.length ? 'Deselect All' : 'Select All'}
                   </button>
                 </div>
 
                 <div className="border border-[#262c3d] rounded-xl bg-[#0d0f15] divide-y divide-[#1e2330] max-h-56 overflow-y-auto">
-                  {installedAddons.length === 0 ? (
+                  {exportableAddons.length === 0 ? (
                     <div className="p-4 text-center text-xs text-slate-500">
-                      No addons installed in your vault to export.
+                      No managed addons installed in your vault to export.
                     </div>
                   ) : (
-                    installedAddons.map((addon) => {
-                      const isSelected = selectedToExport.has(addon.id);
+                    exportableAddons.map((addon) => {
+                      const isLocal = addon.source === 'local';
+                      const isSelected = !isLocal && selectedToExport.has(addon.id);
                       return (
                         <div
                           key={addon.id}
-                          onClick={() => toggleExportItem(addon.id)}
-                          className="flex items-center justify-between p-2.5 px-3 hover:bg-[#161a24] cursor-pointer transition-colors text-xs"
+                          onClick={() => !isLocal && toggleExportItem(addon.id)}
+                          className={`flex items-center justify-between p-2.5 px-3 transition-colors text-xs ${
+                            isLocal
+                              ? 'opacity-50 cursor-not-allowed bg-[#0a0c12]'
+                              : 'hover:bg-[#161a24] cursor-pointer'
+                          }`}
+                          title={
+                            isLocal
+                              ? 'Local-only addon cannot be auto-downloaded. Link a remote source first.'
+                              : undefined
+                          }
                         >
                           <div className="flex items-center gap-2.5 min-w-0">
                             {isSelected ? (
@@ -379,9 +424,15 @@ export const SharePackModal: React.FC<Props> = ({
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            <span className="text-[10px] text-slate-500 font-mono">
-                              v{addon.installed_version || '1.0'}
-                            </span>
+                            {isLocal ? (
+                              <span className="text-[10px] text-amber-400/90 font-semibold">
+                                Local only (cannot auto-download)
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-slate-500 font-mono">
+                                v{addon.installed_version || '1.0'}
+                              </span>
+                            )}
                             <span className="text-[10px] uppercase font-bold px-1.5 py-0.5 rounded bg-[#1a1e29] text-slate-400 border border-[#262c3d]">
                               {addon.source || 'wago'}
                             </span>
@@ -484,7 +535,14 @@ export const SharePackModal: React.FC<Props> = ({
                 <div className="space-y-4">
                   <div className="flex items-center justify-between bg-[#0d0f15] p-3.5 rounded-xl border border-[#262c3d]">
                     <div>
-                      <h4 className="text-sm font-bold text-white">{parsedPack.name}</h4>
+                      <div className="flex items-center gap-2">
+                        <h4 className="text-sm font-bold text-white">{parsedPack.name}</h4>
+                        {parsedPack.game_flavor && (
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">
+                            {parsedPack.game_flavor}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-[11px] text-slate-400">
                         Contains {parsedPack.addons.length} addons • {importSelected.size} selected for install
                       </p>
@@ -494,12 +552,40 @@ export const SharePackModal: React.FC<Props> = ({
                       onClick={() => {
                         setParsedPack(null);
                         setRawJson('');
+                        setConfirmFlavorMismatch(false);
                       }}
                       className="text-xs text-slate-400 hover:text-white transition-colors"
                     >
                       Choose Another File
                     </button>
                   </div>
+
+                  {/* Cross-Flavor Safety Warning Banner */}
+                  {parsedPack.game_flavor && parsedPack.game_flavor !== activeFlavor && (
+                    <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/40 space-y-2 text-xs text-amber-200">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <strong>Game Flavor Mismatch!</strong> This pack was exported for{' '}
+                          <span className="font-mono uppercase text-amber-300">
+                            {parsedPack.game_flavor}
+                          </span>
+                          , but your active vault is{' '}
+                          <span className="font-mono uppercase text-amber-300">{activeFlavor}</span>.
+                          Switch flavors in the top bar first, or confirm below to install anyway.
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-2 text-[11px] text-amber-300 cursor-pointer select-none pt-1">
+                        <input
+                          type="checkbox"
+                          checked={confirmFlavorMismatch}
+                          onChange={(e) => setConfirmFlavorMismatch(e.target.checked)}
+                          className="accent-amber-500"
+                        />
+                        <span>I understand — install into {activeFlavor} anyway</span>
+                      </label>
+                    </div>
+                  )}
 
                   {/* Addon Items in Pack */}
                   <div className="border border-[#262c3d] rounded-xl bg-[#0d0f15] divide-y divide-[#1e2330] max-h-60 overflow-y-auto">
@@ -528,6 +614,10 @@ export const SharePackModal: React.FC<Props> = ({
                                   ? item.repo
                                   : item.source === 'tukui'
                                   ? `tukui:${item.tukui_slug}`
+                                  : item.source === 'wowi'
+                                  ? `wowi:${item.wowi_id}`
+                                  : item.source === 'local'
+                                  ? 'local (manual install required)'
                                   : `wago:${item.wago_slug || item.name}`}
                               </span>
                             </div>
@@ -585,7 +675,13 @@ export const SharePackModal: React.FC<Props> = ({
                     <button
                       type="button"
                       onClick={handleInstallSelected}
-                      disabled={isInstalling || importSelected.size === 0}
+                      disabled={
+                        isInstalling ||
+                        importSelected.size === 0 ||
+                        (Boolean(parsedPack.game_flavor) &&
+                          parsedPack.game_flavor !== activeFlavor &&
+                          !confirmFlavorMismatch)
+                      }
                       className="px-6 py-2.5 text-xs font-bold text-slate-950 bg-cyan-400 hover:bg-cyan-300 disabled:opacity-50 rounded-xl transition-all shadow-md shadow-cyan-400/20 flex items-center gap-2"
                     >
                       {isInstalling ? (

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="public/banner.png" alt="WoW Addon Vault Banner" width="100%" />
+</p>
+
 # 🛡️ WoW Addon Vault
 
 [![Rust](https://img.shields.io/badge/Rust-1.80+-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)

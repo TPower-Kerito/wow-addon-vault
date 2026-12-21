@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import type { WagoSearchResult, Addon } from '../types';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -9,15 +9,43 @@ import {
   Sparkles,
   ChevronDown,
   Layers,
+  FolderOpen,
+  Eye,
+  X,
 } from 'lucide-react';
 import { GithubIcon } from './GithubIcon';
 
+export interface BrowseState {
+  search: string;
+  category: string;
+  sourceFilter: 'all' | 'wago' | 'github' | 'wowi' | 'tukui';
+  sortBy: 'relevance' | 'popularity' | 'updated';
+  page: number;
+  items: WagoSearchResult[];
+  hasMore: boolean;
+  lastQueryKey: string;
+}
+
+export const INITIAL_BROWSE_STATE: BrowseState = {
+  search: '',
+  category: 'all',
+  sourceFilter: 'all',
+  sortBy: 'relevance',
+  page: 1,
+  items: [],
+  hasMore: true,
+  lastQueryKey: '',
+};
+
 interface Props {
   installedAddons: Addon[];
+  browseState: BrowseState;
+  onBrowseStateChange: React.Dispatch<React.SetStateAction<BrowseState>>;
   onSelectAddon: (slug: string) => void;
   onQuickInstall: (slug: string) => void;
   onAddGithub: (repo: string) => void;
   installingId: string | null;
+  showToast: (msg: string, type?: 'info' | 'error') => void;
 }
 
 const CATEGORIES = [
@@ -31,24 +59,38 @@ const CATEGORIES = [
   { id: '1', label: 'Chat & Communication' },
 ];
 
+const SOURCE_FILTERS = [
+  { id: 'all', label: 'All Sources' },
+  { id: 'wago', label: 'Wago' },
+  { id: 'github', label: 'GitHub' },
+  { id: 'wowi', label: 'WoWInterface' },
+  { id: 'tukui', label: 'Tukui' },
+] as const;
+
+const SORT_OPTIONS = [
+  { id: 'relevance', label: 'Relevance' },
+  { id: 'popularity', label: 'Popularity' },
+  { id: 'updated', label: 'Recently Updated' },
+] as const;
+
+const normalizeStrict = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
 export const BrowseView: React.FC<Props> = ({
   installedAddons,
+  browseState,
+  onBrowseStateChange,
   onSelectAddon,
   onQuickInstall,
   onAddGithub,
   installingId,
+  showToast,
 }) => {
-  const [search, setSearch] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [category, setCategory] = useState('all');
-  const [page, setPage] = useState(1);
-  const [items, setItems] = useState<WagoSearchResult[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [hasMore, setHasMore] = useState(true);
+  const { search, category, sourceFilter, sortBy, page, items, hasMore, lastQueryKey } =
+    browseState;
 
-  // Suggestions state
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
+  const [loading, setLoading] = useState(false);
+  const [searchFocused, setSearchFocused] = useState(false);
 
   // GitHub Accordion state
   const [showGithubBox, setShowGithubBox] = useState(false);
@@ -56,10 +98,21 @@ export const BrowseView: React.FC<Props> = ({
   const [githubLoading, setGithubLoading] = useState(false);
 
   const loaderRef = useRef<HTMLDivElement>(null);
+  const searchBoxRef = useRef<HTMLDivElement>(null);
   const requestIdRef = useRef(0);
-  const suggestReqIdRef = useRef(0);
 
-  // Debounce search input (300ms) to prevent race conditions while typing
+  // Close autocomplete dropdown when clicking outside
+  useEffect(() => {
+    const handleOutside = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSearchFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, []);
+
+  // Single debounced search (300ms) to avoid duplicate backend/API requests per keystroke
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(search);
@@ -67,44 +120,21 @@ export const BrowseView: React.FC<Props> = ({
     return () => clearTimeout(timer);
   }, [search]);
 
-  // Fetch when debounced search or category changes
-  useEffect(() => {
-    setPage(1);
-    setItems([]);
-    setHasMore(true);
-    fetchCatalog(1, true, debouncedSearch, category);
-  }, [debouncedSearch, category]);
+  const currentQueryKey = `${debouncedSearch.trim().toLowerCase()}|${category}|${sourceFilter}|${sortBy}`;
 
-  // Autocomplete debounce with request ID tracking
+  // Fetch only when the query key actually changes (preserves cached results on Back navigation)
   useEffect(() => {
-    if (!search.trim() || search.length < 2) {
-      setSuggestions([]);
-      setShowSuggestions(false);
+    if (lastQueryKey === currentQueryKey && items.length > 0) {
       return;
     }
-
-    const timer = setTimeout(async () => {
-      const currentReqId = ++suggestReqIdRef.current;
-      try {
-        const results = await invoke<WagoSearchResult[]>('browse_addons', {
-          page: 1,
-          query: search.trim(),
-          category: null,
-        });
-        if (currentReqId === suggestReqIdRef.current) {
-          const titles = results.slice(0, 5).map((r) => r.name);
-          setSuggestions(titles);
-          setShowSuggestions(titles.length > 0);
-        }
-      } catch (e) {
-        if (currentReqId === suggestReqIdRef.current) {
-          console.error('Failed to get suggestions:', e);
-        }
-      }
-    }, 250);
-
-    return () => clearTimeout(timer);
-  }, [search]);
+    onBrowseStateChange((prev) => ({
+      ...prev,
+      page: 1,
+      items: [],
+      hasMore: true,
+    }));
+    fetchCatalog(1, true, debouncedSearch, category, sourceFilter, sortBy, currentQueryKey);
+  }, [currentQueryKey]);
 
   // Infinite Scroll Observer
   useEffect(() => {
@@ -122,13 +152,16 @@ export const BrowseView: React.FC<Props> = ({
     }
 
     return () => observer.disconnect();
-  }, [loading, hasMore, page]);
+  }, [loading, hasMore, page, currentQueryKey]);
 
   const fetchCatalog = async (
     targetPage: number,
-    reset: boolean = false,
-    searchQuery: string = debouncedSearch,
-    cat: string = category
+    reset: boolean,
+    searchQuery: string,
+    cat: string,
+    src: string,
+    sort: string,
+    queryKey: string
   ) => {
     const currentReqId = ++requestIdRef.current;
     setLoading(true);
@@ -137,22 +170,48 @@ export const BrowseView: React.FC<Props> = ({
         page: targetPage,
         query: searchQuery.trim() ? searchQuery.trim() : null,
         category: cat === 'all' ? null : cat,
+        sourceFilter: src === 'all' ? null : src,
+        sortBy: sort,
       });
 
-      // Ignore response if a newer request was dispatched
       if (currentReqId !== requestIdRef.current) {
         return;
       }
 
-      if (results.length === 0) {
-        setHasMore(false);
-      } else {
-        setItems((prev) => (reset ? results : [...prev, ...results]));
-      }
+      onBrowseStateChange((prev) => {
+        if (results.length === 0) {
+          return {
+            ...prev,
+            items: reset ? [] : prev.items,
+            hasMore: false,
+            lastQueryKey: queryKey,
+          };
+        }
+        if (reset) {
+          return {
+            ...prev,
+            items: results,
+            page: targetPage,
+            hasMore: true,
+            lastQueryKey: queryKey,
+          };
+        }
+        const existingSlugs = new Set(prev.items.map((i) => i.slug));
+        const uniqueNext = results.filter((r) => !existingSlugs.has(r.slug));
+        if (uniqueNext.length === 0) {
+          return { ...prev, hasMore: false, lastQueryKey: queryKey };
+        }
+        return {
+          ...prev,
+          items: [...prev.items, ...uniqueNext],
+          page: targetPage,
+          lastQueryKey: queryKey,
+        };
+      });
     } catch (err) {
       if (currentReqId === requestIdRef.current) {
         console.error('Failed to browse addons:', err);
-        setHasMore(false);
+        onBrowseStateChange((prev) => ({ ...prev, hasMore: false }));
       }
     } finally {
       if (currentReqId === requestIdRef.current) {
@@ -164,8 +223,16 @@ export const BrowseView: React.FC<Props> = ({
   const loadNextPage = () => {
     if (loading || !hasMore) return;
     const nextPage = page + 1;
-    setPage(nextPage);
-    fetchCatalog(nextPage, false, debouncedSearch, category);
+    onBrowseStateChange((prev) => ({ ...prev, page: nextPage }));
+    fetchCatalog(
+      nextPage,
+      false,
+      debouncedSearch,
+      category,
+      sourceFilter,
+      sortBy,
+      currentQueryKey
+    );
   };
 
   const handleGithubSubmit = async (e: React.FormEvent) => {
@@ -181,28 +248,52 @@ export const BrowseView: React.FC<Props> = ({
     }
   };
 
-  // Smart matching: matches slug, normalized name, or folders
-  const isAddonInstalled = (slug: string, name: string) => {
-    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const cleanSlug = norm(slug);
-    const cleanName = norm(name);
+  // Strict matching: prevents false positives like all Plater variants showing "Installed"
+  const findInstalledAddon = (slug: string, name: string): Addon | undefined => {
+    const slugLower = slug.toLowerCase();
+    const expectedId =
+      slugLower.startsWith('github:') ||
+      slugLower.startsWith('tukui:') ||
+      slugLower.startsWith('wowi:')
+        ? slugLower
+        : `wago:${slugLower}`;
 
-    return installedAddons.some((a) => {
-      if (a.wago_slug && norm(a.wago_slug) === cleanSlug) return true;
-      if (a.repo && norm(a.repo) === cleanSlug) return true;
-      if (norm(a.id) === cleanSlug) return true;
-      if (norm(a.name) === cleanName) return true;
+    const isGithub = slugLower.startsWith('github:');
+    const isWowi = slugLower.startsWith('wowi:');
+    const isTukui = slugLower.startsWith('tukui:');
+    const bareSlug = slugLower.replace(/^(wago:|github:|wowi:|tukui:)/, '');
+    const normBareSlug = normalizeStrict(bareSlug);
+    const normName = normalizeStrict(name);
 
-      const cleanInstalled = norm(a.name);
-      if (cleanInstalled.length >= 4 && (cleanSlug.includes(cleanInstalled) || cleanName.includes(cleanInstalled))) {
+    return installedAddons.find((a) => {
+      // 1. Exact vault ID match
+      if (a.id.toLowerCase() === expectedId) return true;
+
+      // 2. Source-specific exact identifier match
+      if (isGithub && a.repo && a.repo.toLowerCase() === bareSlug) return true;
+      if (isWowi && a.wowi_id && a.wowi_id.trim() === bareSlug) return true;
+      if (isTukui && a.source === 'tukui' && a.id.toLowerCase() === expectedId) return true;
+      if (
+        !isGithub &&
+        !isWowi &&
+        !isTukui &&
+        a.wago_slug &&
+        normalizeStrict(a.wago_slug) === normBareSlug
+      ) {
         return true;
       }
 
-      // Check folders
-      if (a.folders && a.folders.some((f) => {
-        const cleanF = norm(f);
-        return cleanF === cleanSlug || cleanSlug.startsWith(cleanF) || cleanName.startsWith(cleanF);
-      })) {
+      // 3. Exact normalized title match (no substring includes/startsWith)
+      if (normName.length >= 2 && normalizeStrict(a.name) === normName) return true;
+
+      // 4. Exact folder name match (no prefix/substring)
+      if (
+        a.folders &&
+        a.folders.some((f) => {
+          const nf = normalizeStrict(f);
+          return nf.length >= 2 && (nf === normBareSlug || nf === normName);
+        })
+      ) {
         return true;
       }
 
@@ -210,42 +301,144 @@ export const BrowseView: React.FC<Props> = ({
     });
   };
 
+  // Lightweight autocomplete suggestions derived directly from the single debounced results
+  const autocompleteSuggestions = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (q.length < 2 || items.length === 0) return [];
+    return items.slice(0, 6);
+  }, [search, items]);
+
+  const handleOpenInstalledFolder = async (e: React.MouseEvent, addonId: string) => {
+    e.stopPropagation();
+    try {
+      await invoke('open_addon_folder', { addonId });
+    } catch (err: any) {
+      showToast(`Could not open folder: ${err}`, 'error');
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Top Header Card & Search Controls */}
       <div className="bg-[#161922] p-5 rounded-2xl border border-[#262c3d] space-y-4">
-        {/* Search Input with Autocomplete */}
-        <div className="relative">
+        {/* Search Input with Lightweight Autocomplete */}
+        <div className="relative" ref={searchBoxRef}>
           <div className="relative flex items-center">
             <Search size={16} className="absolute left-3.5 text-slate-500" />
             <input
               type="text"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onFocus={() => suggestions.length > 0 && setShowSuggestions(true)}
-              placeholder="Search thousands of WoW Addons on Wago (e.g. details, weakauras, plater)..."
-              className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
+              onFocus={() => setSearchFocused(true)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') setSearchFocused(false);
+              }}
+              onChange={(e) =>
+                onBrowseStateChange((prev) => ({ ...prev, search: e.target.value }))
+              }
+              placeholder="Search Wago, WoWInterface, Tukui & GitHub addons (e.g. details, weakauras, plater)..."
+              className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-10 pr-9 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
             />
+            {search && (
+              <button
+                onClick={() => {
+                  onBrowseStateChange((prev) => ({ ...prev, search: '' }));
+                  setSearchFocused(false);
+                }}
+                className="absolute right-3 text-slate-500 hover:text-white transition-colors"
+                title="Clear search"
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
 
-          {/* Autocomplete Dropdown */}
-          {showSuggestions && suggestions.length > 0 && (
-            <div className="absolute top-full left-0 right-0 mt-1 bg-[#1a1e29] border border-[#262c3d] rounded-xl shadow-2xl z-30 overflow-hidden">
-              {suggestions.map((s) => (
-                <button
-                  key={s}
-                  onClick={() => {
-                    setSearch(s);
-                    setShowSuggestions(false);
-                  }}
-                  className="w-full text-left px-4 py-2 text-xs text-slate-200 hover:bg-[#222736] hover:text-amber-400 flex items-center gap-2 border-b border-[#262c3d]/50 last:border-0"
-                >
-                  <Search size={12} className="text-slate-500" />
-                  {s}
-                </button>
-              ))}
+          {searchFocused && autocompleteSuggestions.length > 0 && (
+            <div className="absolute left-0 right-0 top-full mt-1.5 z-30 bg-[#12151f] border border-[#2b3347] rounded-xl shadow-2xl overflow-hidden py-1 animate-in fade-in zoom-in-95 duration-100">
+              <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 border-b border-[#22283a]">
+                Quick Jump Results
+              </div>
+              {autocompleteSuggestions.map((s) => {
+                const inst = findInstalledAddon(s.slug, s.name);
+                return (
+                  <button
+                    key={s.slug}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setSearchFocused(false);
+                      onSelectAddon(s.slug);
+                    }}
+                    className="w-full px-3 py-2 flex items-center justify-between gap-3 hover:bg-[#1b2030] text-left transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {s.image_url ? (
+                        <img
+                          src={s.image_url}
+                          alt={s.name}
+                          className="w-6 h-6 rounded-md object-cover bg-[#0d0f15] shrink-0"
+                        />
+                      ) : (
+                        <div className="w-6 h-6 rounded-md bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center text-cyan-400 shrink-0">
+                          <Layers size={12} />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate">{s.name}</div>
+                        <div className="text-[10px] text-slate-500 truncate">
+                          by {s.author} • {(s.source || 'wago').toUpperCase()}
+                        </div>
+                      </div>
+                    </div>
+                    {inst && (
+                      <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-full shrink-0">
+                        Installed
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           )}
+        </div>
+
+        {/* Source Filters & Sort Controls */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+            {SOURCE_FILTERS.map((sf) => (
+              <button
+                key={sf.id}
+                onClick={() =>
+                  onBrowseStateChange((prev) => ({ ...prev, sourceFilter: sf.id }))
+                }
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold whitespace-nowrap transition-colors border ${
+                  sourceFilter === sf.id
+                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                    : 'bg-[#0d0f15] text-slate-400 hover:text-white border-[#262c3d]'
+                }`}
+              >
+                {sf.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="text-[11px] text-slate-500 font-semibold">Sort:</span>
+            <select
+              value={sortBy}
+              onChange={(e) =>
+                onBrowseStateChange((prev) => ({
+                  ...prev,
+                  sortBy: e.target.value as 'relevance' | 'popularity' | 'updated',
+                }))
+              }
+              className="bg-[#0d0f15] border border-[#262c3d] rounded-lg px-2.5 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-amber-500"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {/* Categories Chips */}
@@ -253,7 +446,9 @@ export const BrowseView: React.FC<Props> = ({
           {CATEGORIES.map((cat) => (
             <button
               key={cat.id}
-              onClick={() => setCategory(cat.id)}
+              onClick={() =>
+                onBrowseStateChange((prev) => ({ ...prev, category: cat.id }))
+              }
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                 category === cat.id
                   ? 'bg-amber-500 text-slate-950 font-bold'
@@ -295,7 +490,11 @@ export const BrowseView: React.FC<Props> = ({
                 disabled={githubLoading || !githubInput.trim()}
                 className="bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center gap-1.5 shrink-0"
               >
-                {githubLoading ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+                {githubLoading ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <Download size={13} />
+                )}
                 Import & Track
               </button>
             </form>
@@ -306,8 +505,43 @@ export const BrowseView: React.FC<Props> = ({
       {/* Catalog Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
         {items.map((addon) => {
-          const installed = isAddonInstalled(addon.slug, addon.name);
-          const isBusy = installingId === `wago:${addon.slug}`;
+          const installedMatch = findInstalledAddon(addon.slug, addon.name);
+          const installed = Boolean(installedMatch);
+          const expectedId =
+            addon.slug.startsWith('github:') ||
+            addon.slug.startsWith('tukui:') ||
+            addon.slug.startsWith('wowi:')
+              ? addon.slug
+              : `wago:${addon.slug}`;
+          const isBusy = installingId === expectedId;
+
+          const detectedSource =
+            addon.source ||
+            (addon.slug.startsWith('github:')
+              ? 'github'
+              : addon.slug.startsWith('tukui:')
+              ? 'tukui'
+              : addon.slug.startsWith('wowi:')
+              ? 'wowi'
+              : 'wago');
+
+          const sourceBadge =
+            detectedSource === 'github'
+              ? { label: 'GitHub', cls: 'bg-purple-500/15 text-purple-300 border-purple-500/30' }
+              : detectedSource === 'wowi'
+              ? {
+                  label: 'WoWInterface',
+                  cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+                }
+              : detectedSource === 'tukui'
+              ? { label: 'Tukui', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' }
+              : { label: 'Wago', cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30' };
+
+          const cardImageUrl =
+            addon.image_url ||
+            (detectedSource === 'github' && addon.slug.startsWith('github:')
+              ? `https://github.com/${addon.slug.replace(/^github:/, '').split('/')[0]}.png?size=96`
+              : null);
 
           return (
             <div
@@ -316,9 +550,9 @@ export const BrowseView: React.FC<Props> = ({
               className="p-4 rounded-2xl bg-[#161922] border border-[#262c3d] hover:border-amber-500/40 hover:bg-[#1a1e29] transition-all cursor-pointer flex flex-col justify-between space-y-3 group"
             >
               <div className="flex items-start gap-3.5">
-                {addon.image_url ? (
+                {cardImageUrl ? (
                   <img
-                    src={addon.image_url}
+                    src={cardImageUrl}
                     alt={addon.name}
                     className="w-12 h-12 rounded-xl object-cover bg-[#0d0f15] border border-[#262c3d] shrink-0"
                   />
@@ -333,6 +567,11 @@ export const BrowseView: React.FC<Props> = ({
                     <h3 className="text-sm font-bold text-white group-hover:text-amber-400 transition-colors truncate">
                       {addon.name}
                     </h3>
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${sourceBadge.cls}`}
+                    >
+                      {sourceBadge.label}
+                    </span>
                   </div>
 
                   <p className="text-xs text-slate-400 line-clamp-2">
@@ -351,46 +590,75 @@ export const BrowseView: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Install button in card footer */}
+              {/* Card footer: Quick Actions for installed addons or Install button */}
               <div
-                className="pt-2 border-t border-[#262c3d]/60 flex items-center justify-between"
+                className="pt-2 border-t border-[#262c3d]/60 flex items-center justify-between gap-2"
                 onClick={(e) => e.stopPropagation()}
               >
-                <span className="text-[10px] text-slate-500 group-hover:text-amber-400/80 transition-colors flex items-center gap-1">
-                  <Sparkles size={11} /> Click to view versions & screenshots
+                <span className="text-[10px] text-slate-500 group-hover:text-amber-400/80 transition-colors flex items-center gap-1 truncate">
+                  <Sparkles size={11} className="shrink-0" /> Click to view versions & details
                 </span>
 
-                <button
-                  onClick={() => onQuickInstall(addon.slug)}
-                  disabled={isBusy}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                    installed
-                      ? 'bg-[#202534] text-emerald-400 border border-emerald-500/30'
-                      : 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md shadow-amber-500/20'
-                  }`}
-                >
-                  {isBusy ? (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {installed && installedMatch && (
                     <>
-                      <Loader2 size={13} className="animate-spin" />
-                      Installing...
-                    </>
-                  ) : installed ? (
-                    <>
-                      <CheckCircle2 size={13} />
-                      Installed
-                    </>
-                  ) : (
-                    <>
-                      <Download size={13} />
-                      Install
+                      <button
+                        onClick={(e) => handleOpenInstalledFolder(e, installedMatch.id)}
+                        className="p-1.5 rounded-lg bg-[#202534] hover:bg-[#2a3145] text-slate-300 hover:text-white border border-[#2e354a] transition-colors"
+                        title="Open Addon Folder"
+                      >
+                        <FolderOpen size={13} />
+                      </button>
+                      <button
+                        onClick={() => onSelectAddon(addon.slug)}
+                        className="p-1.5 rounded-lg bg-[#202534] hover:bg-[#2a3145] text-slate-300 hover:text-white border border-[#2e354a] transition-colors"
+                        title="View Addon Details"
+                      >
+                        <Eye size={13} />
+                      </button>
                     </>
                   )}
-                </button>
+
+                  <button
+                    onClick={() => onQuickInstall(addon.slug)}
+                    disabled={isBusy}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                      installed
+                        ? 'bg-[#202534] text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/15'
+                        : 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md shadow-amber-500/20'
+                    }`}
+                    title={installed ? 'Reinstall / Update this addon' : 'Install this addon'}
+                  >
+                    {isBusy ? (
+                      <>
+                        <Loader2 size={13} className="animate-spin" />
+                        Installing...
+                      </>
+                    ) : installed ? (
+                      <>
+                        <CheckCircle2 size={13} />
+                        Installed
+                      </>
+                    ) : (
+                      <>
+                        <Download size={13} />
+                        Install
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           );
         })}
       </div>
+
+      {/* Empty Search Result State */}
+      {!loading && items.length === 0 && (
+        <div className="p-10 text-center bg-[#161922] border border-[#262c3d] rounded-2xl text-xs text-slate-400">
+          No addons found matching your current search and source filter.
+        </div>
+      )}
 
       {/* Infinite Scroll Loader & End Status */}
       <div ref={loaderRef} className="py-8 text-center text-xs text-slate-500">
