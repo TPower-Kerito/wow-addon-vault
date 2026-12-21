@@ -564,21 +564,96 @@ export const AddonList: React.FC<Props> = ({
   return (
     <div className="space-y-4">
       {/* Search, Filter & View Modes Toolbar */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-[#161922] p-3 rounded-2xl border border-[#262c3d] shadow-lg">
-        {/* Left: Search Input */}
-        <div className="relative flex-1 min-w-[220px]">
-          <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search installed addons..."
-            className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
-          />
+      <div className="flex flex-col gap-3 bg-[#161922] p-3 rounded-2xl border border-[#262c3d] shadow-lg">
+        {/* Row 1: Search Input + Auto-Update Toggle + View Modes */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          {/* Left: Search Input */}
+          <div className="relative flex-1 min-w-[200px]">
+            <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search installed addons..."
+              className="w-full bg-[#0d0f15] border border-[#262c3d] rounded-xl pl-9 pr-4 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 transition-colors"
+            />
+          </div>
+
+          {/* Right: Auto-Update Quick Toggle & View Mode Toggle Buttons */}
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            {onToggleAutoUpdate && (
+              <button
+                onClick={onToggleAutoUpdate}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-all ${
+                  autoUpdateEnabled
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/40 shadow-sm shadow-amber-500/10'
+                    : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white'
+                }`}
+                title="Toggle automatic updates for managed addons"
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    autoUpdateEnabled ? 'bg-amber-400 animate-ping' : 'bg-slate-600'
+                  }`}
+                />
+                <span>Auto-Update: {autoUpdateEnabled ? 'ON' : 'OFF'}</span>
+              </button>
+            )}
+
+            <div className="flex items-center gap-1 bg-[#0d0f15] p-1 rounded-xl border border-[#262c3d]">
+              <button
+                onClick={() => handleSetViewMode('table')}
+                title="Table View (Columns)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'table'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <LayoutList size={16} />
+              </button>
+
+              <button
+                onClick={() => handleSetViewMode('list')}
+                title="List View (Detailed Cards)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'list'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <List size={16} />
+              </button>
+
+              <button
+                onClick={() => handleSetViewMode('tiles')}
+                title="Tiles View (Grid)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'tiles'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <LayoutGrid size={16} />
+              </button>
+
+              <button
+                onClick={() => handleSetViewMode('grouped')}
+                title="Grouped View (By Status)"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  viewMode === 'grouped'
+                    ? 'bg-amber-500/20 text-amber-400 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
+                }`}
+              >
+                <Layers size={16} />
+              </button>
+            </div>
+          </div>
         </div>
 
-        {/* Center: Filter Pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 scrollbar-none">
+        {/* Row 2: Filter Pills (wrapped cleanly so External & Hidden are never clipped) */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#242b3d]/70">
           <button
             onClick={() => setFilter('all')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
@@ -689,80 +764,6 @@ export const AddonList: React.FC<Props> = ({
               Hidden ({hiddenCount})
             </button>
           )}
-        </div>
-
-        {/* Right: Auto-Update Quick Toggle & View Mode Toggle Buttons */}
-        <div className="flex items-center gap-2 shrink-0 self-end lg:self-center">
-          {/* Quick Auto-Update Switch */}
-          {onToggleAutoUpdate && (
-            <button
-              onClick={onToggleAutoUpdate}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition-all ${
-                autoUpdateEnabled
-                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40 shadow-sm shadow-amber-500/10'
-                  : 'bg-[#0d0f15] text-slate-400 border-[#262c3d] hover:text-white'
-              }`}
-              title="Toggle automatic updates for all addons"
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  autoUpdateEnabled ? 'bg-amber-400 animate-ping' : 'bg-slate-600'
-                }`}
-              />
-              <span>Auto-Update: {autoUpdateEnabled ? 'ON' : 'OFF'}</span>
-            </button>
-          )}
-
-          {/* View Mode Buttons (CurseForge style) */}
-          <div className="flex items-center gap-1 bg-[#0d0f15] p-1 rounded-xl border border-[#262c3d]">
-            <button
-              onClick={() => handleSetViewMode('table')}
-              title="Table View (CurseForge Columns)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'table'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <LayoutList size={16} />
-            </button>
-
-            <button
-              onClick={() => handleSetViewMode('list')}
-              title="List View (Detailed Cards)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'list'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <List size={16} />
-            </button>
-
-            <button
-              onClick={() => handleSetViewMode('tiles')}
-              title="Tiles View (Grid)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'tiles'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <LayoutGrid size={16} />
-            </button>
-
-            <button
-              onClick={() => handleSetViewMode('grouped')}
-              title="Grouped View (By Status)"
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'grouped'
-                  ? 'bg-amber-500/20 text-amber-400 shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161922]'
-              }`}
-            >
-              <Layers size={16} />
-            </button>
-          </div>
         </div>
       </div>
 

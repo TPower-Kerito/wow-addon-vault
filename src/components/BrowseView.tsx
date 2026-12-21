@@ -537,6 +537,12 @@ export const BrowseView: React.FC<Props> = ({
               ? { label: 'Tukui', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' }
               : { label: 'Wago', cls: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30' };
 
+          const cardImageUrl =
+            addon.image_url ||
+            (detectedSource === 'github' && addon.slug.startsWith('github:')
+              ? `https://github.com/${addon.slug.replace(/^github:/, '').split('/')[0]}.png?size=96`
+              : null);
+
           return (
             <div
               key={addon.slug}
@@ -544,9 +550,9 @@ export const BrowseView: React.FC<Props> = ({
               className="p-4 rounded-2xl bg-[#161922] border border-[#262c3d] hover:border-amber-500/40 hover:bg-[#1a1e29] transition-all cursor-pointer flex flex-col justify-between space-y-3 group"
             >
               <div className="flex items-start gap-3.5">
-                {addon.image_url ? (
+                {cardImageUrl ? (
                   <img
-                    src={addon.image_url}
+                    src={cardImageUrl}
                     alt={addon.name}
                     className="w-12 h-12 rounded-xl object-cover bg-[#0d0f15] border border-[#262c3d] shrink-0"
                   />

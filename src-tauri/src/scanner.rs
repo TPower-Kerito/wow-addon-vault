@@ -754,6 +754,9 @@ pub fn convert_scanned_to_addons_with_catalogue(
                 matched_repo = Some(entry.full_name.clone());
                 matched_wago_slug = entry.wago_id.clone().or_else(|| s.wago_id.clone());
                 matched_wowi_id = entry.wowi_id.clone().or_else(|| s.wowi_id.clone());
+                if matched_image.is_none() {
+                    matched_image = crate::sources::github_avatar_url(&entry.full_name);
+                }
                 if matched_summary.is_none() || matched_summary.as_deref() == Some("") {
                     matched_summary = entry.description.clone();
                 }
@@ -769,6 +772,7 @@ pub fn convert_scanned_to_addons_with_catalogue(
                 matched_source = "github".to_string();
                 matched_id = "github:DeadlyBossMods/DBM-Retail".to_string();
                 matched_repo = Some("DeadlyBossMods/DBM-Retail".to_string());
+                matched_image = crate::sources::github_avatar_url("DeadlyBossMods/DBM-Retail");
             } else if folder_lower == "details"
                 || s.folders.iter().any(|f| f.eq_ignore_ascii_case("details"))
             {

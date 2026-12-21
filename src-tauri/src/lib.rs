@@ -97,6 +97,14 @@ async fn get_addons(state: tauri::State<'_, Arc<AppState>>) -> Result<Vec<Addon>
                 modified = true;
             }
         }
+        if a.source == "github" && a.image_url.is_none() {
+            if let Some(repo) = &a.repo {
+                if let Some(avatar) = sources::github_avatar_url(repo) {
+                    a.image_url = Some(avatar);
+                    modified = true;
+                }
+            }
+        }
         if let Some(ifaces) = &a.interface_versions {
             let filtered = scanner::filter_and_prioritize_interfaces(ifaces, Some(active_flavor));
             if filtered != *ifaces {
@@ -430,6 +438,7 @@ async fn add_addon_from_github(
     )
     .await?;
 
+    let avatar_url = sources::github_avatar_url(&gh.repo);
     let addon = Addon {
         id: format!("github:{}", gh.repo),
         name: gh.name,
@@ -444,7 +453,7 @@ async fn add_addon_from_github(
         folders: Vec::new(),
         download_url: Some(gh.download_url),
         summary: Some(gh.summary),
-        image_url: None,
+        image_url: avatar_url,
         updated_at: gh.release_date,
         ignored: None,
         release_channel: None,
@@ -1088,6 +1097,9 @@ async fn check_all_updates(
                             if upd.release_date.is_some() {
                                 addon.updated_at = upd.release_date;
                             }
+                            if addon.image_url.is_none() {
+                                addon.image_url = sources::github_avatar_url(&repo);
+                            }
                             addon.has_update = has_new;
                             addon.last_check_error = None;
                         }
@@ -1164,6 +1176,13 @@ async fn check_all_updates(
                             addon.download_url = wago_addon.download_url;
                             addon.has_update = has_new;
                             addon.last_check_error = None;
+                            // Sync canonical Wago slug & id (e.g. `Plater` -> `plater-nameplates`)
+                            if let Some(canon_slug) = wago_addon.wago_slug {
+                                if !canon_slug.is_empty() {
+                                    addon.wago_slug = Some(canon_slug.clone());
+                                    addon.id = format!("wago:{}", canon_slug);
+                                }
+                            }
                             if addon.image_url.is_none() && wago_addon.image_url.is_some() {
                                 addon.image_url = wago_addon.image_url;
                             }
@@ -1219,7 +1238,14 @@ async fn check_all_updates(
     }
 
     indexed_addons.sort_by_key(|(idx, _)| *idx);
-    let final_addons: Vec<Addon> = indexed_addons.into_iter().map(|(_, a)| a).collect();
+    // Deduplicate cleanly in case canonical Wago slug sync collided with an existing entry
+    let mut final_addons: Vec<Addon> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for (_, a) in indexed_addons {
+        if seen_ids.insert(a.id.clone()) {
+            final_addons.push(a);
+        }
+    }
     let updates_available = final_addons
         .iter()
         .filter(|a| a.managed && !a.ignored.unwrap_or(false) && a.has_update)
@@ -1355,11 +1381,32 @@ async fn rematch_addon_sources(
             let mut wago_broken = false;
             if addon.source == "wago" && !has_broken_error {
                 if let Some(slug) = &addon.wago_slug {
-                    if let Err(err) =
-                        sources::fetch_wago_details(&app_state, slug, Some(flavor.as_str())).await
+                    match sources::fetch_wago_details(&app_state, slug, Some(flavor.as_str())).await
                     {
-                        if err.contains("404") {
-                            wago_broken = true;
+                        Ok(det) => {
+                            // Always sync canonical Wago slug (e.g. `Plater` -> `plater-nameplates`)
+                            // and backfill missing thumbnail (`BugGrabber`, `CraftSim`, `RareScanner`, etc.)
+                            let real_slug = det.id.trim_start_matches("wago:").to_string();
+                            if !real_slug.is_empty() && addon.wago_slug.as_deref() != Some(real_slug.as_str()) {
+                                addon.wago_slug = Some(real_slug.clone());
+                                addon.id = format!("wago:{}", real_slug);
+                                was_rematched = true;
+                            }
+                            if addon.image_url.is_none() && det.image_url.is_some() {
+                                addon.image_url = det.image_url;
+                                thumb_backfilled = true;
+                            }
+                            if det.download_url.is_some() && addon.download_url.is_none() {
+                                addon.download_url = det.download_url;
+                            }
+                            if det.latest_version.is_some() && addon.latest_version.is_none() {
+                                addon.latest_version = det.latest_version;
+                            }
+                        }
+                        Err(err) => {
+                            if err.contains("404") {
+                                wago_broken = true;
+                            }
                         }
                     }
                 } else {
@@ -1553,7 +1600,7 @@ async fn rematch_addon_sources(
                 }
             }
 
-            // Step 3: Backfill missing thumbnail for managed addons (e.g. GitHub-sourced GatherMate2, KeystoneLoot, MiniCC)
+            // Step 3: Backfill missing thumbnail for managed addons (Wago & GitHub)
             if addon.image_url.is_none() && addon.source != "local" {
                 let target_key = normalize_match_key(&addon.name);
                 if let Some(wslug) = addon.wago_slug.clone().or(toc_wago_id) {
@@ -1583,6 +1630,15 @@ async fn rematch_addon_sources(
                             (rk == target_key || sk == target_key) && r.image_url.is_some()
                         }) {
                             addon.image_url = exact.image_url;
+                            thumb_backfilled = true;
+                        }
+                    }
+                }
+                // Fallback for GitHub addons: owner avatar URL (zero API rate-limit cost)
+                if addon.image_url.is_none() && addon.source == "github" {
+                    if let Some(repo) = &addon.repo {
+                        if let Some(avatar) = sources::github_avatar_url(repo) {
+                            addon.image_url = Some(avatar);
                             thumb_backfilled = true;
                         }
                     }
@@ -3331,5 +3387,42 @@ mod tests {
         assert_eq!(versions[1].version, "v2.1.0");
         assert_eq!(versions[1].stability.as_deref(), Some("Release"));
         assert_eq!(versions[1].download_url, "https://dl/v2.1.0.zip");
+    }
+
+    #[test]
+    fn test_html_entity_decoding_wowi_retail_filtering_and_github_avatar() {
+        // 1. Numeric decimal, hex, and named HTML entity decoding
+        assert_eq!(
+            sources::decode_html_entities("DBM &#54392;&#52852; &amp; &quot;Quotes&quot; &#x27;Test&#x27;"),
+            "DBM \u{D478}\u{CE74} & \"Quotes\" 'Test'"
+        );
+        assert_eq!(
+            sources::decode_html_entities("Plain Text Without Entities"),
+            "Plain Text Without Entities"
+        );
+
+        // 2. Strict WoWInterface Retail filtering: accepts 10.x/11.x/12.x, rejects Classic-only, ancient 6.x-9.x, and null/empty
+        assert!(sources::wowi_supports_flavor(&["12.1.7".to_string()], "retail"));
+        assert!(sources::wowi_supports_flavor(&["11.0.2".to_string(), "1.15.2".to_string()], "retail"));
+        assert!(sources::wowi_supports_flavor(&["10.2.7".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&["1.13.2".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&["1.15.9".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&["2.5.6".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&["3.4.3".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&["6.2".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&["9.2.7".to_string()], "retail"));
+        assert!(!sources::wowi_supports_flavor(&[], "retail"));
+
+        // 3. GitHub owner avatar fallback URL (zero API quota)
+        assert_eq!(
+            sources::github_avatar_url("GatherMate2/GatherMate2").as_deref(),
+            Some("https://github.com/GatherMate2.png?size=96")
+        );
+        assert_eq!(
+            sources::github_avatar_url("github:WeakAuras/WeakAuras2").as_deref(),
+            Some("https://github.com/WeakAuras.png?size=96")
+        );
+        assert!(sources::github_avatar_url("").is_none());
+        assert!(sources::github_avatar_url("../bad/repo").is_none());
     }
 }

@@ -594,6 +594,19 @@ pub async fn fetch_github_release(
     })
 }
 
+pub fn github_avatar_url(repo: &str) -> Option<String> {
+    let clean = repo.trim().trim_start_matches("github:").trim_matches('/');
+    let owner = clean.split('/').next()?.trim();
+    if owner.is_empty()
+        || !owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(format!("https://github.com/{}.png?size=96", owner))
+}
+
 pub fn canonical_source_url(source: &str, target: &str) -> Option<String> {
     let clean = target.trim();
     if clean.is_empty() {
@@ -1112,13 +1125,15 @@ pub async fn fetch_wago_addon(
         ));
     }
 
+    let canonical_slug = details.id.trim_start_matches("wago:").to_string();
+
     Ok(Addon {
-        id: format!("wago:{}", slug),
+        id: format!("wago:{}", canonical_slug),
         name: details.name,
         author: details.author,
         source: "wago".to_string(),
         repo: None,
-        wago_slug: Some(slug.to_string()),
+        wago_slug: Some(canonical_slug),
         wowi_id: None,
         installed_version: None,
         latest_version: details.latest_version,
@@ -1543,7 +1558,7 @@ pub fn parse_wowi_id(input: &str) -> Result<String, String> {
 
 pub fn wowi_supports_flavor(game_versions: &[String], game_flavor: &str) -> bool {
     if game_versions.is_empty() {
-        return true;
+        return false;
     }
     let norm = crate::config::normalize_flavor_id(Some(game_flavor));
     game_versions.iter().any(|v| {
@@ -1732,20 +1747,22 @@ pub async fn fetch_wowi_details(
         flavor_lbl
     };
 
+    let clean_version = decode_html_entities(&d.version);
+
     Ok(AddonDetails {
         id: format!("wowi:{}", d.id),
-        name: html_escape::decode_html_entities(&d.title),
+        name: decode_html_entities(&d.title),
         author: if d.author.trim().is_empty() {
             "WoWInterface Author".to_string()
         } else {
-            html_escape::decode_html_entities(&d.author)
+            decode_html_entities(&d.author)
         },
         summary,
         description,
         image_url,
         screenshots,
         versions: vec![AddonVersion {
-            version: d.version.clone(),
+            version: clean_version.clone(),
             game_version: game_version_label,
             download_url: download_url.clone(),
             release_date,
@@ -1757,7 +1774,7 @@ pub async fn fetch_wowi_details(
         source_url: canonical_url,
         source: "wowi".to_string(),
         downloads: Some(format_download_count(d.downloads)),
-        latest_version: Some(d.version),
+        latest_version: Some(clean_version),
     })
 }
 
@@ -2112,53 +2129,54 @@ pub async fn browse_addons_combined(
                 if item.title.trim().is_empty() {
                     return false;
                 }
+                // Strictly enforce active flavor compatibility (excludes Classic-only & ancient 6.x-9.x/null on Retail)
+                if !wowi_supports_flavor(&item.game_versions, active_flavor) {
+                    return false;
+                }
                 if q_str.is_empty() {
-                    wowi_supports_flavor(&item.game_versions, active_flavor) || item.downloads >= 10_000
+                    true
                 } else {
-                    item.title.to_lowercase().contains(&q_str)
-                        || item.author.to_lowercase().contains(&q_str)
+                    let decoded_title = decode_html_entities(&item.title).to_lowercase();
+                    let decoded_author = decode_html_entities(&item.author).to_lowercase();
+                    decoded_title.contains(&q_str) || decoded_author.contains(&q_str)
                 }
             })
             .collect();
 
-        wowi_matches.sort_by(|a, b| {
-            let ca = wowi_supports_flavor(&a.game_versions, active_flavor);
-            let cb = wowi_supports_flavor(&b.game_versions, active_flavor);
-            cb.cmp(&ca).then_with(|| b.downloads.cmp(&a.downloads))
-        });
+        wowi_matches.sort_by(|a, b| b.downloads.cmp(&a.downloads));
 
         let per_page = if src_filter == "wowi" { 24usize } else { 12usize };
         let skip = ((page.saturating_sub(1)) as usize) * per_page;
         for item in wowi_matches.into_iter().skip(skip).take(per_page) {
-            let compat = wowi_supports_flavor(&item.game_versions, active_flavor);
+            let clean_ver = decode_html_entities(item.version.trim());
             let gv_summary = if item.game_versions.is_empty() {
-                if item.version.trim().is_empty() {
+                if clean_ver.is_empty() {
                     "WoWInterface addon".to_string()
                 } else {
-                    format!("WoWInterface • v{}", item.version.trim())
+                    format!("WoWInterface • v{}", clean_ver)
                 }
             } else {
                 format!(
                     "WoWInterface • v{} • Patches: {}",
-                    item.version.trim(),
+                    clean_ver,
                     item.game_versions.join(", ")
                 )
             };
             combined.push(WagoSearchResult {
-                name: html_escape::decode_html_entities(item.title.trim()),
+                name: decode_html_entities(item.title.trim()),
                 summary: gv_summary,
                 slug: format!("wowi:{}", item.id),
                 author: if item.author.trim().is_empty() {
                     "WoWInterface Author".to_string()
                 } else {
-                    html_escape::decode_html_entities(item.author.trim())
+                    decode_html_entities(item.author.trim())
                 },
                 image_url: None,
                 downloads: Some(format_download_count(item.downloads)),
                 updated_at: format_epoch_ms_date(item.last_update),
                 source: Some("wowi".to_string()),
                 download_count: Some(item.downloads),
-                flavor_compatible: Some(compat),
+                flavor_compatible: Some(true),
             });
         }
     }
@@ -2196,7 +2214,7 @@ pub async fn browse_addons_combined(
                     }),
                     slug: format!("github:{}", c.full_name),
                     author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
-                    image_url: None,
+                    image_url: github_avatar_url(&c.full_name),
                     downloads: Some("GitHub".to_string()),
                     updated_at: None,
                     source: Some("github".to_string()),
@@ -2267,7 +2285,7 @@ pub async fn browse_addons_combined(
                         .unwrap_or_else(|| format!("Open source addon on GitHub: {}", c.full_name)),
                     slug: format!("github:{}", c.full_name),
                     author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
-                    image_url: None,
+                    image_url: github_avatar_url(&c.full_name),
                     downloads: Some("GitHub".to_string()),
                     updated_at: None,
                     source: Some("github".to_string()),
@@ -2297,7 +2315,7 @@ pub async fn browse_addons_combined(
                             .unwrap_or_else(|| format!("GitHub repo: {}", c.full_name)),
                         slug: format!("github:{}", c.full_name),
                         author: c.full_name.split('/').next().unwrap_or("GitHub").to_string(),
-                        image_url: None,
+                        image_url: github_avatar_url(&c.full_name),
                         downloads: Some("GitHub".to_string()),
                         updated_at: None,
                         source: Some("github".to_string()),
@@ -2694,14 +2712,61 @@ fn urlencoding(s: &str) -> String {
     encoded
 }
 
+pub fn decode_html_entities(input: &str) -> String {
+    html_escape::decode_html_entities(input)
+}
+
 mod html_escape {
     pub fn decode_html_entities(input: &str) -> String {
-        input
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#039;", "'")
-            .replace("&apos;", "'")
+        if !input.contains('&') {
+            return input.to_string();
+        }
+        let mut out = String::with_capacity(input.len());
+        let bytes = input.as_bytes();
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'&' {
+                if let Some(rel_semi) = input[i..].find(';') {
+                    if rel_semi > 1 && rel_semi <= 12 {
+                        let entity = &input[i + 1..i + rel_semi];
+                        let decoded: Option<char> = if let Some(hex_str) =
+                            entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                        {
+                            u32::from_str_radix(hex_str, 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        } else if let Some(dec_str) = entity.strip_prefix('#') {
+                            dec_str.parse::<u32>().ok().and_then(char::from_u32)
+                        } else {
+                            match entity {
+                                "amp" => Some('&'),
+                                "lt" => Some('<'),
+                                "gt" => Some('>'),
+                                "quot" => Some('"'),
+                                "apos" => Some('\''),
+                                "nbsp" => Some(' '),
+                                _ => None,
+                            }
+                        };
+
+                        if let Some(ch) = decoded {
+                            out.push(ch);
+                            i += rel_semi + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if let Some(ch) = input[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+
+        out
     }
 }

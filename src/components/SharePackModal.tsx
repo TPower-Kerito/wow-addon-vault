@@ -56,11 +56,15 @@ export const SharePackModal: React.FC<Props> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Sync export selection every time modal opens (fixes stale useState)
+  const exportableAddons = installedAddons.filter(
+    (a) => !a.hidden && a.managed !== false && a.source !== 'local'
+  );
+
+  // Sync export selection every time modal opens (managed & non-hidden addons only)
   useEffect(() => {
     if (isOpen) {
       const shareableIds = installedAddons
-        .filter((a) => a.source !== 'local')
+        .filter((a) => !a.hidden && a.managed !== false && a.source !== 'local')
         .map((a) => a.id);
       setSelectedToExport(new Set(shareableIds));
       setConfirmFlavorMismatch(false);
@@ -81,17 +85,17 @@ export const SharePackModal: React.FC<Props> = ({
   };
 
   const toggleSelectAllExport = () => {
-    if (selectedToExport.size === installedAddons.length) {
+    if (selectedToExport.size === exportableAddons.length) {
       setSelectedToExport(new Set());
     } else {
-      setSelectedToExport(new Set(installedAddons.map((a) => a.id)));
+      setSelectedToExport(new Set(exportableAddons.map((a) => a.id)));
     }
   };
 
   // Build the AddonPack object (includes game_flavor and all 4 clean sources)
   const generatePackObject = (): AddonPack => {
-    const items: AddonPackItem[] = installedAddons
-      .filter((a) => selectedToExport.has(a.id) && a.source !== 'local')
+    const items: AddonPackItem[] = exportableAddons
+      .filter((a) => selectedToExport.has(a.id))
       .map((a) => {
         let src = a.source || 'wago';
         let repo = a.repo || null;
@@ -375,24 +379,24 @@ export const SharePackModal: React.FC<Props> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-300">
-                    Included Addons ({selectedToExport.size} of {installedAddons.length})
+                    Included Managed Addons ({selectedToExport.size} of {exportableAddons.length})
                   </span>
                   <button
                     type="button"
                     onClick={toggleSelectAllExport}
                     className="text-[11px] text-purple-400 hover:text-purple-300 transition-colors"
                   >
-                    {selectedToExport.size === installedAddons.length ? 'Deselect All' : 'Select All'}
+                    {selectedToExport.size === exportableAddons.length ? 'Deselect All' : 'Select All'}
                   </button>
                 </div>
 
                 <div className="border border-[#262c3d] rounded-xl bg-[#0d0f15] divide-y divide-[#1e2330] max-h-56 overflow-y-auto">
-                  {installedAddons.length === 0 ? (
+                  {exportableAddons.length === 0 ? (
                     <div className="p-4 text-center text-xs text-slate-500">
-                      No addons installed in your vault to export.
+                      No managed addons installed in your vault to export.
                     </div>
                   ) : (
-                    installedAddons.map((addon) => {
+                    exportableAddons.map((addon) => {
                       const isLocal = addon.source === 'local';
                       const isSelected = !isLocal && selectedToExport.has(addon.id);
                       return (
