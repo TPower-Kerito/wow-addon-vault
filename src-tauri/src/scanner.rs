@@ -275,6 +275,7 @@ pub fn group_submodules(raw_list: Vec<RawTocInfo>) -> Vec<ScannedAddon> {
         ("Details", &["Details_"], "Details"),
         ("WeakAuras", &["WeakAuras"], "WeakAuras"),
         ("ArchonTooltip", &["Archon"], "Archon"),
+        ("GatherMate2", &["GatherMate2_", "GatherMate2Storage_"], "GatherMate2"),
     ];
 
     for (preferred_root, prefixes, exact) in suites {

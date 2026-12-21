@@ -3425,4 +3425,74 @@ mod tests {
         assert!(sources::github_avatar_url("").is_none());
         assert!(sources::github_avatar_url("../bad/repo").is_none());
     }
+
+    #[test]
+    fn test_gathermate2_storage_submodule_grouping() {
+        let raw = vec![
+            scanner::RawTocInfo {
+                folder_name: "GatherMate2".to_string(),
+                title: "GatherMate2".to_string(),
+                version: "1.52.8".to_string(),
+                author: "nevcairiel".to_string(),
+                notes: None,
+                wago_id: None,
+                curse_id: None,
+                wowi_id: Some("21293".to_string()),
+                tukui_id: None,
+                interface_versions: vec!["120107".to_string()],
+                x_part_of: None,
+                dependencies: vec![],
+            },
+            scanner::RawTocInfo {
+                folder_name: "GatherMate2Storage_Dragonflight".to_string(),
+                title: "GatherMate2: Storage for Dragonflight".to_string(),
+                version: "1.52.3".to_string(),
+                author: "nevcairiel".to_string(),
+                notes: None,
+                wago_id: None,
+                curse_id: None,
+                wowi_id: None,
+                tukui_id: None,
+                interface_versions: vec!["120107".to_string()],
+                x_part_of: None,
+                dependencies: vec![],
+            },
+            scanner::RawTocInfo {
+                folder_name: "GatherMate2Storage_TheWarWithin".to_string(),
+                title: "GatherMate2: Storage for The War Within".to_string(),
+                version: "1.52.3".to_string(),
+                author: "nevcairiel".to_string(),
+                notes: None,
+                wago_id: None,
+                curse_id: None,
+                wowi_id: None,
+                tukui_id: None,
+                interface_versions: vec!["120107".to_string()],
+                x_part_of: None,
+                dependencies: vec![],
+            },
+            scanner::RawTocInfo {
+                folder_name: "GatherMate2Storage_Midnight".to_string(),
+                title: "GatherMate2: Storage for Midnight".to_string(),
+                version: "1.52.3".to_string(),
+                author: "nevcairiel".to_string(),
+                notes: None,
+                wago_id: None,
+                curse_id: None,
+                wowi_id: None,
+                tukui_id: None,
+                interface_versions: vec!["120107".to_string()],
+                x_part_of: None,
+                dependencies: vec![],
+            },
+        ];
+
+        let grouped = scanner::group_submodules(raw);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].folder_name, "GatherMate2");
+        assert_eq!(grouped[0].folders.len(), 4);
+        assert!(grouped[0].folders.contains(&"GatherMate2Storage_Dragonflight".to_string()));
+        assert!(grouped[0].folders.contains(&"GatherMate2Storage_TheWarWithin".to_string()));
+        assert!(grouped[0].folders.contains(&"GatherMate2Storage_Midnight".to_string()));
+    }
 }
